@@ -1,0 +1,13 @@
+node_modules/
+dist/
+out/
+Orbit-Desktop-*/
+*.zip
+*.log
+work/
+workspace.json
+project-files-index.json
+codex-executable.txt
+.codex/
+.env
+.env.*

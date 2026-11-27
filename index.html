@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#000000" />
+  <title>Orbit</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="window-titlebar"><span id="windowStatus" role="status">Idle</span></div>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Projects and agents">
+      <div class="panel-grip sidebar-grip" role="separator" aria-orientation="vertical" aria-label="Resize projects panel" tabindex="0" data-panel-width="sidebar"></div>
+      <div class="brand-row">
+        <span class="brand-mark" data-icon="orbit"></span><strong class="brand-name">Orbit</strong>
+        <button class="icon-button sidebar-collapse" id="collapseSidebar" aria-label="Collapse sidebar" title="Collapse sidebar" data-icon="sidebar"></button>
+      </div>
+      <div class="sidebar-section projects-section">
+        <div class="section-heading">
+          <span>Projects</span>
+          <div class="project-actions">
+            <button class="icon-button" id="newProjectFolderButton" aria-label="New folder" title="New folder" data-icon="folder-add"></button>
+            <button class="icon-button" id="newProjectButton" aria-label="New project" title="New project" data-icon="plus"></button>
+          </div>
+        </div>
+        <div id="projectList" class="project-list"></div>
+      </div>
+      <div class="sidebar-section agents-section">
+        <div class="section-heading"><span>Agents</span><button class="icon-button" id="addAgentButton" aria-label="Add agent" title="Add agent" data-icon="plus"></button></div>
+        <div id="agentList" class="agent-list"></div>
+      </div>
+      <div class="sidebar-bottom">
+        <button class="sidebar-link" id="settingsButton"><span data-icon="settings"></span><span>Settings</span></button>
+        <button class="sidebar-link" id="addMachineButton"><span data-icon="plus"></span><span>Add machine</span></button>
+      </div>
+    </aside>
+    <main class="canvas-column" aria-label="Project canvas">
+      <header class="panel-bar">
+        <span class="project-heading"><span data-icon="workflow"></span><strong id="breadcrumbProject"></strong></span>
+        <div class="toolbar">
+          <button class="icon-button" id="openCanvasFolderButton" aria-label="Open canvas folder" title="Open canvas folder" data-icon="folder-outline"></button>
+          <button class="icon-button" id="fitViewButton" aria-label="Fit canvas" title="Fit canvas" data-icon="scan"></button>
+          <button class="icon-button" id="addNodeButton" aria-label="Add node" title="Add node" data-icon="plus"></button>
+          <button class="icon-button mobile-chat-button" id="toggleChatButton" aria-label="Open chat" title="Open chat" data-icon="message"></button>
+        </div>
+      </header>
+      <div id="canvasStage" class="canvas-stage" tabindex="0" aria-label="Project canvas. Scroll to pan or hold Ctrl and scroll to zoom.">
+        <canvas id="dotGrid" class="dot-grid" aria-hidden="true"></canvas>
+        <div id="canvasSurface" class="canvas-surface">
+          <svg id="edgeLayer" class="edge-layer" aria-hidden="true"></svg>
+          <div id="nodeLayer" class="node-layer"></div>
+        </div>
+        <svg id="draftEdge" class="draft-edge" aria-hidden="true"></svg>
+        <div id="edgeCutCursor" class="edge-cut-cursor" aria-hidden="true" hidden></div>
+        <div id="marquee" class="marquee" hidden></div>
+        <div class="zoom-controls">
+          <button id="zoomOutButton" aria-label="Zoom out" title="Zoom out" data-icon="minus"></button>
+          <span id="zoomLabel">100%</span>
+          <button id="zoomInButton" aria-label="Zoom in" title="Zoom in" data-icon="plus"></button>
+          <button id="dotSettingsButton" aria-label="Canvas dots" title="Canvas dots" aria-expanded="false" aria-controls="dotSettings" data-icon="grid-dots"></button>
+          <div class="dot-settings" id="dotSettings" role="group" aria-label="Canvas dots" hidden>
+            <div class="dot-settings-heading"><strong>Canvas dots</strong><button type="button" id="resetDotSettings">Reset</button></div>
+            <label for="dotSize">Size <output id="dotSizeValue" for="dotSize"></output></label>
+            <input id="dotSize" data-dot-setting="size" type="range" min="0.8" max="3.6" step="0.1"/>
+            <label for="dotDensity">Density <output id="dotDensityValue" for="dotDensity"></output></label>
+            <input id="dotDensity" data-dot-setting="density" type="range" min="50" max="150" step="5"/>
+            <label for="dotBrightness">Background brightness <output for="dotBrightness"></output></label>
+            <input id="dotBrightness" data-dot-setting="brightness" type="range" min="0" max="100"/>
+            <label for="dotCursorBrightness">Near-cursor brightness <output for="dotCursorBrightness"></output></label>
+            <input id="dotCursorBrightness" data-dot-setting="cursorBrightness" type="range" min="0" max="100"/>
+            <label for="dotCursorSize">Near-cursor size <output for="dotCursorSize"></output></label>
+            <input id="dotCursorSize" data-dot-setting="cursorSize" type="range" min="75" max="200"/>
+            <label for="dotColor">Background color <input id="dotColor" data-dot-setting="color" type="color"/></label>
+            <label for="dotCursorColor">Near-cursor color <input id="dotCursorColor" data-dot-setting="cursorColor" type="color"/></label>
+          </div>
+        </div>
+      </div>
+    </main>
+    <aside id="chatPanel" class="chat-panel" aria-label="Project chat">
+      <div class="panel-grip chat-grip" role="separator" aria-orientation="vertical" aria-label="Resize chat panel" tabindex="0" data-panel-width="chat"></div>
+      <header class="panel-bar">
+        <span class="project-heading"><span data-icon="message"></span><strong>Chat</strong></span>
+        <button class="chat-agent-picker" id="chatAgentPicker" type="button" aria-haspopup="menu" aria-expanded="false" aria-labelledby="chatAgentLabel">
+          <span id="chatAgentLabel">All Agents</span><span data-icon="chevron" aria-hidden="true"></span>
+        </button>
+        <button class="icon-button chat-collapse" id="collapseChat" type="button" aria-controls="chatBody" aria-expanded="true"
+          aria-label="Collapse chat" title="Collapse chat" data-icon="chat-sidebar"></button>
+      </header>
+      <div class="chat-body" id="chatBody">
+        <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+        <div class="chat-composer-wrap">
+          <div id="dictationIndicator" class="dictation-indicator hidden"><span class="recording-dot"></span><span>Recording…</span><button id="stopDictationButton">Stop</button></div>
+          <div id="pendingAttachments" class="pending-attachments hidden"></div>
+          <div class="chat-composer">
+            <textarea id="chatInput" rows="2" placeholder="Message…" aria-label="Message to project"></textarea>
+            <div class="composer-bottom">
+              <div class="composer-tools">
+                <button class="composer-icon" id="attachButton" title="Attach file" aria-label="Attach file" data-icon="paperclip"></button>
+                <button class="composer-icon" id="dictationButton" title="Dictation" aria-label="Dictation" data-icon="mic"></button>
+                <button class="composer-icon" id="voiceModeButton" title="Voice mode" aria-label="Voice mode" data-icon="headphones"></button>
+              </div>
+              <button id="sendButton" class="send-button" title="Send" aria-label="Send" data-icon="send"></button>
+            </div>
+          </div>
+          <input id="attachmentInput" type="file" hidden multiple />
+        </div>
+      </div>
+    </aside>
+  </div>
+  <div id="modalRoot" class="modal-root hidden"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
