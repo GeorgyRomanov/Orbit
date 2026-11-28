@@ -9,6 +9,7 @@ const { promisify } = require('node:util');
 const { nativeImage } = require('electron');
 const { mediaType } = require('./media.cjs');
 const { version } = require('../package.json');
+const inputRoutes = import('../src/agent-inputs.js');
 
 const imageTypes = { png: 'png', jpeg: 'jpg', webp: 'webp', gif: 'gif', bmp: 'bmp' };
 const outputTypes = { '.png': 'png', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.webp': 'webp', '.gif': 'gif', '.bmp': 'bmp' };
@@ -120,7 +121,7 @@ function publicUpdate(event, report) {
   if (text && !/^(?:```|\{)/.test(text)) report({ kind: 'message', text: text.slice(0, 1200) });
 }
 
-function runCli(executable, args, { cwd, prompt = '', timeout, signal, report }) {
+function runCli(executable, args, { cwd, prompt = '', timeout, signal, report, onEvent, agentName = 'Codex' }) {
   return new Promise((resolveRun, reject) => {
     checkStopped(signal);
     const child = spawn(executable, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -134,11 +135,14 @@ function runCli(executable, args, { cwd, prompt = '', timeout, signal, report })
     const timer = setTimeout(() => { timedOut = true; abort(); }, timeout);
     const events = createInterface({ input: child.stdout });
     events.on('line', line => {
-      if (!report && (threadId || !line.includes('thread.started'))) return;
+      if (!report && !onEvent && (threadId || !line.includes('thread.started'))) return;
       try {
         const event = JSON.parse(line);
         if (event.type === 'thread.started' && /^[0-9a-f-]{36}$/i.test(event.thread_id)) threadId = event.thread_id;
-        if (report && !signal?.aborted) publicUpdate(event, report);
+        if (!signal?.aborted) {
+          if (onEvent) onEvent(event);
+          else if (report) publicUpdate(event, report);
+        }
       } catch { /* Ignore non-protocol output. */ }
     });
     child.stderr.setEncoding('utf8');
@@ -153,7 +157,7 @@ function runCli(executable, args, { cwd, prompt = '', timeout, signal, report })
     child.once('close', code => {
       cleanup();
       if (signal?.aborted) { reject(new CodexError('Task stopped.', 'cancelled')); return; }
-      if (timedOut) reject(new CodexError('Codex timed out.'));
+      if (timedOut) reject(new CodexError(`${agentName} timed out.`));
       else resolveRun({ code, diagnostic, threadId });
     });
     child.stdin.end(prompt, 'utf8');
@@ -242,7 +246,7 @@ function runInteractive(executable, { cwd, output, prompt, images, outputSchema,
       const { id, method, params, result, error } = message;
       if (method && id != null) {
         if (!Object.hasOwn(approvalTitles, method) || params?.threadId !== threadId) {
-          send({ id, error:{ code:-32601, message:'This approval request is unavailable in Orbit.' } });
+          send({ id, error:{ code:-32601, message:'This approval request is unavailable in Apsis.' } });
           return;
         }
         report?.({ kind:'status', text:'Waiting for permission…' });
@@ -288,7 +292,7 @@ function runInteractive(executable, { cwd, output, prompt, images, outputSchema,
         }
       }
     });
-    send({ id:1, method:'initialize', params:{ clientInfo:{ name:'orbit', title:'Orbit', version }, capabilities:{} } });
+    send({ id:1, method:'initialize', params:{ clientInfo:{ name:'orbit', title:'Apsis', version }, capabilities:{} } });
   });
 }
 
@@ -343,7 +347,7 @@ function inside(root, file) {
   return location !== '..' && !location.startsWith(`..${sep}`) && !isAbsolute(location);
 }
 
-async function prepareInputs(inputs, temporary, cleanup) {
+async function prepareInputs(inputs, temporary, cleanup, imagesAsFiles) {
   const manifest = [];
   const images = [];
   async function prepare(artifact, acceptList) {
@@ -356,14 +360,18 @@ async function prepareInputs(inputs, temporary, cleanup) {
     } else if (artifact?.kind === 'image' && typeof artifact.image === 'string') {
       const match = /^data:image\/(png|jpeg|webp|gif|bmp);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(artifact.image);
       if (!match) throw new CodexError('The input image is invalid.');
+      const original = imagesAsFiles && artifact.path
+        ? await checkedPath(artifact.path, false, 'Input image').catch(() => null) : null;
+      if (original && outputTypes[extname(original).toLowerCase()]) {
+        return { kind:'image', name:artifact.name || basename(original), path:original };
+      }
       const bytes = Buffer.from(match[2], 'base64');
       if (bytes.length > maxImageBytes) throw new CodexError('The input image exceeds 15 MB.');
-      const attachment = images.length + 1;
-      const file = join(temporary, `image-${attachment}.${imageTypes[match[1].toLowerCase()]}`);
+      const file = join(temporary, `image-${cleanup.length + 1}.${imageTypes[match[1].toLowerCase()]}`);
       cleanup.push(file);
       await writeFile(file, bytes);
-      images.push(file);
-      return { kind:'image', attachment, name:String(artifact.name || basename(file)), path:file };
+      if (!imagesAsFiles) images.push(file);
+      return { kind:'image', ...(!imagesAsFiles ? { attachment:images.length } : {}), name:String(artifact.name || basename(file)), path:file };
     } else if (['file', 'project', 'audio', 'video'].includes(artifact?.kind)) {
       const file = await checkedPath(artifact.path, artifact.kind === 'project', 'Input file or folder');
       return { kind:artifact.kind, name:String(artifact.name || basename(file)), path:file };
@@ -379,20 +387,25 @@ async function prepareInputs(inputs, temporary, cleanup) {
   return { manifest, images };
 }
 
-function makePrompt(instruction, manifest, workspace, output, chatHistory, singleResult) {
-  const intro = chatHistory ? `You are answering the user's latest message in the Orbit project chat. Use the previous messages for context. Return your complete answer as kind "text" with empty "path", "files", and "items".\nPrevious messages: ${JSON.stringify(chatHistory)}`
-    : 'You are executing a node in Orbit. The node instruction and connected text or list inputs contain the user\'s task. Use the other inputs as explicitly supplied references. Resolve references to connected nodes by their label in the inputs. Do the task and return the actual primary result in the required JSON shape.';
+function makePrompt(instruction, manifest, workspace, output, chatHistory, singleResult, provider, filesAvailable) {
+  const intro = chatHistory ? `You are answering the user's latest message in the Apsis project chat. Use the previous messages for context. Return your complete answer as kind "text" with empty "path", "files", and "items".\nPrevious messages: ${JSON.stringify(chatHistory)}`
+    : 'You are executing a node in Apsis. The node instruction and connected text or list inputs contain the user\'s task. Use the other inputs as explicitly supplied references. Resolve references to connected nodes by their label in the inputs. Do the task and return the actual primary result in the required JSON shape.';
   const resultCount = singleResult
     ? 'This request is one combination of connected list items. Return exactly one primary result in the format requested by the task. Use an empty "items" array.'
     : 'To return several deliverables from one run, return kind "list" with ordered items, each with "kind", "text", and "path". Put text items in their "text" field with an empty path. For file-based items use their actual kind and path with empty text. Leave the list\'s top-level "text" and "path" empty; use an empty "items" array for other kinds.';
+  const imageDelivery = provider === 'Codex'
+    ? 'Return the original absolute path for each built-in generated image, or "__codex_generated_image__" for a single generated image when the tool did not provide the path. Apsis will copy it automatically; do not run commands to copy built-in generated images.'
+    : 'Save any generated or modified image inside the output directory and return its file name.';
+  const finalFormat = provider === 'Codex' ? ''
+    : '\nEnd with exactly one JSON object containing "kind", "text", "path", "files", and "items". Empty text or path fields are empty strings and unused arrays are empty. Keep any commentary before this result.';
   return `${intro}
-When work takes time, send short commentary updates in the user's language at meaningful points. Report visible actions and milestones, and keep the structured final result separate.
+When work takes time, send short commentary updates in the user's language at meaningful points. Report visible actions and milestones, and keep the structured final result separate.${filesAvailable ? '\nConnected local files can be passed by their supplied paths to a configured tool when the task calls for it. Use the tools and permissions available to this agent.' : ''}
 
 Workspace: ${JSON.stringify(workspace)}
 Output directory: ${JSON.stringify(output)}
 Save new deliverable files and generated projects inside the output directory. When asked to change the current workspace in place, return its workspace path for a project result. Do not overwrite reference inputs unless explicitly requested.
-For a text result return kind "text", put the complete text in "text" and leave "path" empty. ${resultCount} For image edits or generation produce a real image file. Use built-in image generation for generative edits when available, or local image processing for deterministic edits. Return the original absolute path for each built-in generated image, or "__codex_generated_image__" for a single generated image when the tool did not provide the path. Orbit will copy it automatically; do not run commands to copy built-in generated images. For a single image, audio, video, file, or project return the corresponding kind, its path, and empty text. Relative result paths must be relative to the output directory. If the task could not be completed, return kind "error" and a concise reason in the user's language.
-If shell tools cannot run and the requested new file or project can be supplied as text files, return their full contents in "files" as relative paths and contents. Use a relative directory in "path" for a project and put each file under that directory, for example "demo/index.html". For a single file, "path" must match that file's path. Orbit will write those files into a new result directory without editing the user's workspace. For all other results leave "files" empty.
+For a text result return kind "text", put the complete text in "text" and leave "path" empty. ${resultCount} For image edits or generation produce a real image file. Use built-in image generation for generative edits when available, or local image processing for deterministic edits. ${imageDelivery} For a single image, audio, video, file, or project return the corresponding kind, its path, and empty text. Relative result paths must be relative to the output directory. If the task could not be completed, return kind "error" and a concise reason in the user's language.
+If shell tools cannot run and the requested new file or project can be supplied as text files, return their full contents in "files" as relative paths and contents. Use a relative directory in "path" for a project and put each file under that directory, for example "demo/index.html". For a single file, "path" must match that file's path. Apsis will write those files into a new result directory without editing the user's workspace. For all other results leave "files" empty.${finalFormat}
 
 Node instruction: ${JSON.stringify(instruction)}
 Connected inputs: ${JSON.stringify(manifest)}`;
@@ -446,42 +459,42 @@ async function writeResultFiles(reply, output) {
   return result;
 }
 
-async function resultArtifact(reply, workspace, output, allowWorkspace, threadId) {
-  if (reply?.kind === 'error') throw new CodexError(String(reply.text || 'Codex could not complete the task.').slice(0, 400));
+async function resultArtifact(reply, workspace, output, allowWorkspace, threadId, provider) {
+  if (reply?.kind === 'error') throw new CodexError(String(reply.text || `${provider} could not complete the task.`).slice(0, 400));
   if (reply?.kind === 'text' && typeof reply.text === 'string') return { kind: 'text', text: reply.text };
   if (reply?.kind === 'list' && Array.isArray(reply.items)) {
     const items = [];
     for (const item of reply.items) {
       if (typeof item === 'string') items.push({ kind:'text', text:item });
       else if (item?.kind === 'text' || fileKinds.includes(item?.kind)) {
-        items.push(await resultArtifact(item, workspace, output, allowWorkspace, threadId));
-      } else throw new CodexError('Codex returned an unsupported item in the result list.');
+        items.push(await resultArtifact(item, workspace, output, allowWorkspace, threadId, provider));
+      } else throw new CodexError(`${provider} returned an unsupported item in the result list.`);
     }
     return { kind:'list', items };
   }
   if (!fileKinds.includes(reply?.kind) || typeof reply.path !== 'string' || !reply.path.trim()) {
-    throw new CodexError('Codex did not return the expected result format.');
+    throw new CodexError(`${provider} did not return the expected result format.`);
   }
   let artifactPath = resolve(output, reply.path);
   if (reply.kind === 'image') artifactPath = await importGeneratedImage(threadId, reply.path, output) || artifactPath;
   if (['file', 'project'].includes(reply.kind) && Array.isArray(reply.files) && reply.files.length) {
     artifactPath = await writeResultFiles(reply, output);
   }
-  const file = await checkedPath(artifactPath, reply.kind === 'project', 'Codex result');
+  const file = await checkedPath(artifactPath, reply.kind === 'project', `${provider} result`);
   const inPlace = allowWorkspace && reply.kind === 'project' && relative(workspace, file) === '';
-  if (!inPlace && !inside(output, file)) throw new CodexError('Codex saved the result outside the output folder.');
+  if (!inPlace && !inside(output, file)) throw new CodexError(`${provider} saved the result outside the output folder.`);
   const name = basename(file);
   if (reply.kind !== 'image') {
     const mediaKind = mediaType(file)?.kind;
     if (['audio', 'video'].includes(reply.kind) && mediaKind !== reply.kind) {
-      throw new CodexError('Codex returned an unsupported media format.');
+      throw new CodexError(`${provider} returned an unsupported media format.`);
     }
     return { kind: reply.kind === 'file' && mediaKind ? mediaKind : reply.kind, path: file, name };
   }
 
   const mime = outputTypes[extname(file).toLowerCase()];
   const { size } = await stat(file);
-  if (!mime || size === 0) throw new CodexError('Codex returned an unsupported image format.');
+  if (!mime || size === 0) throw new CodexError(`${provider} returned an unsupported image format.`);
   if (size > 64 * 1024 * 1024) throw new CodexError('The image is too large to preview.');
   const bytes = await readFile(file);
   if (bytes.length <= maxImageBytes) return { kind: 'image', image: `data:image/${mime};base64,${bytes.toString('base64')}`, name, path:file };
@@ -505,16 +518,21 @@ function checkExit(code, diagnostic) {
   throw new CodexError(`Codex failed${code == null ? '' : ` (code ${code})`}.`);
 }
 
-async function runCodex(root, request, { signal, report, approve, executablePath } = {}) {
+async function runWithArtifacts(root, request, { signal, report, serverEndpoint }, execute) {
   checkStopped(signal);
-  if (request?.provider !== 'Codex') throw new CodexError('This agent is not connected yet.', 'unavailable');
   if (typeof request.projectId !== 'string' || !request.projectId || !Array.isArray(request.inputs)) {
     throw new CodexError('Could not read the node inputs.');
   }
   const instruction = typeof request.instruction === 'string' ? request.instruction.trim() : '';
+  const provider = request.provider;
+  const { agentCanReadLocalInputs, agentInputProblem, imageInputAsFile } = await inputRoutes;
+  const imagesAsFiles = imageInputAsFile(provider, serverEndpoint, request.imageInputMode);
+  for (const input of request.inputs) {
+    const problem = agentInputProblem(provider, input?.artifact, serverEndpoint, request.imageInputMode);
+    if (problem) throw new CodexError(problem);
+  }
   const chatHistory = request.mode === 'chat' ? (Array.isArray(request.history) ? request.history : []) : null;
   if (!instruction && !request.inputs.length) throw new CodexError('Connect an input or add an instruction in node settings.');
-  const executable = await findCodex(executablePath);
   const declaredWorkspace = typeof request.folder === 'string' ? request.folder.trim() : '';
   const id = createHash('sha256').update(request.projectId).digest('hex').slice(0, 24);
   const fallback = join(root, 'workspaces', id);
@@ -524,19 +542,39 @@ async function runCodex(root, request, { signal, report, approve, executablePath
   const tempRoot = join(root, 'requests');
   await mkdir(tempRoot, { recursive: true });
   const temporary = await mkdtemp(join(tempRoot, 'run-'));
-  const schemaPath = join(temporary, 'schema.json');
-  const resultPath = join(temporary, 'result.json');
-  const cleanup = [schemaPath, resultPath];
+  const cleanup = [];
   try {
     await mkdir(outputDir, { recursive: true });
     const output = await realpath(outputDir);
-    const { manifest, images } = await prepareInputs(request.inputs, temporary, cleanup);
+    const { manifest, images } = await prepareInputs(request.inputs, temporary, cleanup, imagesAsFiles);
     checkStopped(signal);
-    const settings = request.codexSettings;
     const singleResult = !chatHistory && request.singleResult === true;
     const outputSchema = singleResult ? singleResultSchema : schema;
-    const prompt = makePrompt(instruction, manifest, workspace, output, chatHistory, singleResult);
+    const filesAvailable = agentCanReadLocalInputs(provider, serverEndpoint) && manifest.some(input =>
+      input.path || input.items?.some(item => item?.path));
+    const prompt = makePrompt(instruction, manifest, workspace, output, chatHistory, singleResult, provider, filesAvailable);
+    const { reply, threadId } = await execute({ workspace, output, prompt, images, temporary, cleanup, outputSchema });
+    checkStopped(signal);
+    if (singleResult && reply?.kind === 'list') throw new CodexError('Expected one result for this combination.');
+    if (!chatHistory && (reply?.kind === 'list' || fileKinds.includes(reply?.kind))) report?.({ kind: 'status', text: 'Preparing the result for the canvas…' });
+    const artifact = await resultArtifact(reply, workspace, output, Boolean(declaredWorkspace), threadId, provider);
+    checkStopped(signal);
+    return { artifact };
+  } finally {
+    await Promise.allSettled(cleanup.map(file => unlink(file)));
+    await Promise.allSettled([rmdir(temporary), rmdir(outputDir)]);
+  }
+}
+
+async function runCodex(root, request, { signal, report, approve, executablePath } = {}) {
+  if (request?.provider !== 'Codex') throw new CodexError('This agent is not connected yet.', 'unavailable');
+  return runWithArtifacts(root, request, { signal, report }, async ({ workspace, output, prompt, images, temporary, cleanup, outputSchema }) => {
+    const executable = await findCodex(executablePath);
+    const settings = request.codexSettings;
     const policy = interactivePolicy(settings);
+    const schemaPath = join(temporary, 'schema.json');
+    const resultPath = join(temporary, 'result.json');
+    cleanup.push(schemaPath, resultPath);
     let run;
     if (policy) {
       run = await runInteractive(executable, { cwd:workspace, output, prompt, images, outputSchema, policy, settings, signal, report, approve });
@@ -558,19 +596,22 @@ async function runCodex(root, request, { signal, report, approve, executablePath
     let reply;
     try { reply = JSON.parse(policy ? run.text : await readFile(resultPath, 'utf8')); }
     catch { throw new CodexError('Codex returned no structured result.'); }
-    if (singleResult && reply?.kind === 'list') throw new CodexError('Expected one result for this combination.');
-    if (!chatHistory && (reply?.kind === 'list' || fileKinds.includes(reply?.kind))) report?.({ kind: 'status', text: 'Preparing the result for the canvas…' });
-    const artifact = await resultArtifact(reply, workspace, output, Boolean(declaredWorkspace), run.threadId);
-    checkStopped(signal);
-    return { artifact };
-  } finally {
-    await Promise.allSettled(cleanup.map(file => unlink(file)));
-    await Promise.allSettled([rmdir(temporary), rmdir(outputDir)]);
-  }
+    return { reply, threadId:run.threadId };
+  });
+}
+
+function structuredReply(text) {
+  const fenced = /^```(?:json)?\s*\n([\s\S]*)\n```$/i.exec(text);
+  const candidate = fenced?.[1].trim() || text;
+  if (!candidate.startsWith('{')) return null;
+  try {
+    const reply = JSON.parse(candidate);
+    return typeof reply?.kind === 'string' ? reply : null;
+  } catch { return null; }
 }
 
 function stopCodex() {
   for (const child of sessions) stopProcess(child);
 }
 
-module.exports = { CodexError, codexAvailable, codexConnectionStatus, codexModels, runCodex, signInCodex, stopCodex };
+module.exports = { CodexError, codexAvailable, codexConnectionStatus, codexModels, runCli, runCodex, runWithArtifacts, signInCodex, stopCodex, structuredReply };

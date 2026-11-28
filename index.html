@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#000000" />
-  <title>Orbit</title>
+  <title>Apsis</title>
+  <link rel="icon" type="image/png" href="./assets/icons/apsis.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -13,7 +14,7 @@
     <aside class="sidebar" aria-label="Projects and agents">
       <div class="panel-grip sidebar-grip" role="separator" aria-orientation="vertical" aria-label="Resize projects panel" tabindex="0" data-panel-width="sidebar"></div>
       <div class="brand-row">
-        <span class="brand-mark" data-icon="orbit"></span><strong class="brand-name">Orbit</strong>
+        <img class="brand-mark" src="./assets/icons/apsis.png" alt="" width="28" height="28" draggable="false" /><strong class="brand-name">Apsis</strong>
         <button class="icon-button sidebar-collapse" id="collapseSidebar" aria-label="Collapse sidebar" title="Collapse sidebar" data-icon="sidebar"></button>
       </div>
       <div class="sidebar-section projects-section">
@@ -51,6 +52,8 @@
           <svg id="edgeLayer" class="edge-layer" aria-hidden="true"></svg>
           <div id="nodeLayer" class="node-layer"></div>
         </div>
+        <div id="alignmentGuideX" class="alignment-guide alignment-guide-x" aria-hidden="true" hidden></div>
+        <div id="alignmentGuideY" class="alignment-guide alignment-guide-y" aria-hidden="true" hidden></div>
         <svg id="draftEdge" class="draft-edge" aria-hidden="true"></svg>
         <div id="edgeCutCursor" class="edge-cut-cursor" aria-hidden="true" hidden></div>
         <div id="marquee" class="marquee" hidden></div>

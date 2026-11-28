@@ -1,6 +1,6 @@
-# Orbit
+# Apsis
 
-Orbit is a Windows Electron app for visual workflows backed by a locally installed Codex CLI. `src/app.js` renders the canvas and chat. `src/store.js` initializes and migrates project state. `src/api.js` connects renderer requests to the Electron preload bridge. `electron/main.cjs` handles IPC and local state, and `electron/codex.cjs` prepares inputs, runs Codex, and validates its results.
+Apsis is a Windows Electron app for visual workflows backed by locally installed Codex and OpenCode CLIs. `src/app.js` renders the canvas and chat. `src/store.js` initializes and migrates project state. `src/api.js` connects renderer requests to the Electron preload bridge. `electron/main.cjs` handles IPC and local state. `electron/codex.cjs` runs Codex and validates shared request artifacts. `electron/opencode.cjs` discovers OpenCode and reads its model and agent settings.
 
 ## Development
 
@@ -10,6 +10,6 @@ Orbit is a Windows Electron app for visual workflows backed by a locally install
 
 ## Codex integration
 
-- Orbit detects a native `codex.exe`, checks its login status, and lets the local user connect or sign in. Codex owns its own authentication. Orbit stores its selected executable path locally.
+- Apsis detects a native `codex.exe`, checks its login status, and lets the local user connect or sign in. Codex owns its own authentication. Apsis stores its selected executable path locally.
 - The runtime prompt is built in `electron/codex.cjs` and describes the instruction, named inputs, output directory, and expected structured result. Images are attached separately. Projects and users may supply their own workspace instructions.
-- Keep local Codex credentials, Orbit workspace state, generated media, personal names and paths, and test profiles out of commits and release archives. The ZIP contains the application and its runtime files.
+- Keep local Codex credentials, Apsis workspace state, generated media, personal names and paths, and test profiles out of commits and release archives. The ZIP contains the application and its runtime files.

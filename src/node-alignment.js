@@ -2,7 +2,6 @@ const ATTRACT_RADIUS = 7;
 const RELEASE_RADIUS = 9;
 const LOCK_RADIUS = 3;
 const HOLD_RADIUS = 4;
-const MAX_CROSS_GAP = 300;
 const EDGE_ANCHORS = [0, 1];
 
 const AXES = {
@@ -58,16 +57,22 @@ function matchAxis(axis, moving, targets, held, zoom, linkedPorts, slowBoost) {
   // Widen the snap zone in screen pixels as the canvas zooms out.
   const distanceScale = zoom / ((1 + .8 * Math.max(0, 1 - zoom)) * slowBoost);
   let nearest = null;
+  let nearestGap = Infinity;
 
   for (const target of targets) {
     const gap = Math.max(0, target[cross] - end, start - target[cross] - target[crossSize]);
-    if (gap * zoom > MAX_CROSS_GAP) continue;
+    const distantBoost = 1 + .18 * Math.min(1, Math.max(0, (gap * zoom - 250) / 400));
     for (const rail of railsFor(axis, moving, target, linkedPorts)) {
       const wasLocked = Boolean(held?.latched && held.key === rail.key);
-      const match = applyAttraction(rail, moving[axis], distanceScale, wasLocked);
+      const match = applyAttraction(rail, moving[axis], distanceScale / distantBoost, wasLocked);
       if (!match) continue;
       if (wasLocked) return match;
-      if (!nearest || match.distance < nearest.distance) nearest = match;
+      const offset = Math.abs(match.position - moving[axis]);
+      const nearestOffset = nearest ? Math.abs(nearest.position - moving[axis]) : Infinity;
+      if (offset < nearestOffset || offset === nearestOffset && gap < nearestGap) {
+        nearest = match;
+        nearestGap = gap;
+      }
     }
   }
   return nearest;

@@ -1,6 +1,7 @@
 import { createDotGrid, defaultDotSettings, normalizeDotSettings } from './dot-grid.js';
 import { icon } from './icons.js';
 import { alignNode } from './node-alignment.js';
+import { separateNodes } from './node-separation.js';
 import { isImageSource, nodeLabels, normalizeArtifact, outputKind, resultArtifact, resultItems } from './artifacts.js';
 import { loadState, hydrateState, saveState, newProject, newNode, uid } from './store.js';
 import { backend, setBackendAdapter, BackendCancelledError, BackendNotConnectedError } from './api.js';
@@ -10,15 +11,17 @@ import { executeSubspace, graphTree } from './subspaces.js';
 import { bindEdgeCursor, findEdgeHit } from './edge-cursor.js';
 import { applyUndo, captureFields, captureGeometry, indexedItems, rememberGeometry, rememberInsertion, rememberUndo, restoreIndexed } from './canvas-undo.js';
 import { agentNumbers } from './agent-order.js';
+import { agentCanReadLocalInputs, agentInputProblem, imageInputAsFile } from './agent-inputs.js';
 import { acceptsListItem, appendListItem, extractListItem, isFeedList, isVisualMedia, prependListItems, removeListItem,
   resultListFields, shiftListItemEdges, standaloneListItem } from './result-list.js';
 import { createListInsertion } from './list-insertion.js';
 
 const esc = (value = '') => String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const $ = (selector) => document.querySelector(selector);
-const [desktopRaw, cachedCodexModels] = await Promise.all([
+const [desktopRaw, cachedCodexModels, defaultProjectLocation] = await Promise.all([
   window.desktop?.loadState?.().catch(() => null),
-  window.desktop?.codexModels?.().catch(() => []) ?? []
+  window.desktop?.codexModels?.().catch(() => []) ?? [],
+  window.desktop?.defaultProjectLocation?.().catch(() => null)
 ]);
 const firstRun = window.desktop?.loadState ? desktopRaw == null : false;
 const state = window.desktop?.loadState ? hydrateState(desktopRaw) : loadState();
@@ -34,6 +37,53 @@ const activeAgentRuns = new WeakSet();
 const chatAgentFilters = new WeakMap();
 const liveChatStages = new WeakMap();
 const builtInChatAgent = { id:'agent-codex', name:'Codex', provider:'Codex' };
+const cliSetups = new Map([
+  ['OpenCode', { id:'agent-opencode', check:'openCodeConnectionStatus', locate:'locateOpenCode', guide:'openOpenCodeGuide',
+    setupAttribute:'data-opencode-setup', modalId:'openCodeSetupModal', filenames:'opencode.exe or opencode-cli.exe',
+    setupLabel:'Set up a model' }],
+  ['GitHub Copilot', { id:'agent-github-copilot', check:'copilotConnectionStatus', locate:'locateCopilot', guide:'openCopilotGuide',
+    setupAttribute:'data-copilot-setup', modalId:'copilotSetupModal', filenames:'copilot.exe', signIn:'signInCopilot',
+    setupLabel:'Sign in to GitHub' }],
+  ['Antigravity', { id:'agent-antigravity', check:'antigravityConnectionStatus', locate:'locateAntigravity', guide:'openAntigravityGuide',
+    setupAttribute:'data-antigravity-setup', modalId:'antigravitySetupModal', filenames:'agy.exe', catalog:'antigravityCatalog',
+    guidedSignIn:true }],
+  ['Cursor', { id:'agent-cursor', check:'cursorConnectionStatus', locate:'locateCursor', guide:'openCursorGuide',
+    setupAttribute:'data-cursor-setup', modalId:'cursorSetupModal', filenames:'cursor-agent.exe or agent.exe', catalog:'cursorCatalog',
+    setupLabel:'Sign-in guide' }]
+]);
+const availableClis = new Set();
+const serverSetups = new Map([
+  ['Hermes Agent', { id:'agent-hermes', fields:{ model:'Model', effort:'Reasoning', session:'Session' }, url:'http://127.0.0.1:8642' }],
+  ['OpenClaw', { id:'agent-openclaw', fields:{ agent:'Agent', session:'Session' }, url:'http://127.0.0.1:18789' }]
+]);
+const availableServers = new Set();
+const serverEndpoints = new Map();
+const imageInputChoices = [{ value:'auto', label:'Attach to model' }, { value:'files', label:'Provide as files' }];
+const serverCatalogs = new Map();
+const serverSessions = [{ id:'', name:'New session' }, { id:'project', name:'Keep context' }];
+const hermesEfforts = ['none','minimal','low','medium','high','xhigh','max','ultra'];
+const claudeChoices = {
+  model:[['','Default'],['sonnet','Sonnet'],['opus','Opus'],['haiku','Haiku'],['fable','Fable']],
+  effort:[['','Default'],['low','Low'],['medium','Medium'],['high','High'],['xhigh','Very high'],['max','Maximum'],['ultracode','Ultracode']],
+  permissions:[['','Default'],['acceptEdits','Accept edits'],['plan','Plan'],['auto','Auto'],['dontAsk','Don’t ask']]
+};
+const claudeLabels = { model:'Model', effort:'Reasoning', permissions:'Permission mode' };
+const agentPickerSelectors = '[data-agent-choice], [data-codex-model], [data-codex-approval], [data-opencode-setting], [data-copilot-setting], [data-server-setting], [data-stream-setting], [data-claude-setting], #inspectAgent';
+const openCodeCatalogs = new WeakMap();
+const copilotCatalogs = new Map();
+const openCodeModes = [{ id:'build', name:'Build' }, { id:'plan', name:'Plan' }];
+const copilotModes = [{ id:'', name:'Default' }, { id:'interactive', name:'Agent' }, { id:'plan', name:'Plan' }];
+const copilotPermissions = [{ id:'', name:'CLI defaults' }, { id:'assisted', name:'Assisted' }];
+const copilotLabels = { model:'Model', mode:'Mode', effort:'Reasoning', permissions:'Permissions' };
+const streamFields = new Map([
+  ['Antigravity', { model:'Model', mode:'Mode', effort:'Reasoning', agent:'Agent profile', sandbox:'Sandbox' }],
+  ['Cursor', { model:'Model', mode:'Mode' }]
+]);
+const streamCatalogs = new Map();
+const streamModes = {
+  Antigravity:[['','CLI default'],['auto','Auto'],['plan','Plan'],['accept-edits','Accept edits']],
+  Cursor:[['','Agent'],['plan','Plan'],['ask','Ask']]
+};
 const expandedFeedTexts = new WeakSet();
 const mediaItemKeys = new WeakMap();
 let mediaItemCount = 0;
@@ -101,7 +151,7 @@ async function saveDesktop() {
   try {
     const report = await window.desktop.saveState(JSON.stringify(state));
     updateFilePaths(report?.updates);
-    const warning = report?.failed ? 'Could not update the Orbit Projects folder.'
+    const warning = report?.failed ? 'Could not update the project folders.'
       : report?.missing ? 'Some files could not be saved in their project folder.' : '';
     if (warning && warning !== lastStorageWarning) toast(warning);
     lastStorageWarning = warning;
@@ -232,14 +282,22 @@ function renderSidebar() {
 
 function renderAgentList() {
   $('#agentList').innerHTML = state.agents.map(a => {
-    const connected = a.provider === 'Codex' ? codexConnected : a.connection === 'connected';
-    const title = `${a.name} · ${connected ? 'Connected' : 'Awaiting connection'}`;
+    const cli = cliSetups.get(a.provider);
+    const server = serverSetups.has(a.provider);
+    const installed = cli && availableClis.has(a.provider);
+    const connected = a.provider === 'Codex' ? codexConnected : cli ? installed && a.connection === 'connected'
+      : server ? availableServers.has(a.provider) : a.connection === 'connected';
+    const status = claudeDraft(a) ? 'Draft' : connected ? 'Connected' : installed ? 'CLI detected' : 'Awaiting connection';
+    const title = `${a.name} · ${status}`;
     const markup = `
       ${providerIcon(a, 'agent-icon')}
       <span class="agent-name">${esc(a.name)}</span>
       <span class="agent-status${connected ? ' connected' : ''}"></span>`;
-    return a.provider === 'Codex' && window.desktop?.codexConnectionStatus
-      ? `<button class="agent-row agent-setup-row" type="button" data-codex-setup title="${esc(title)}" aria-label="Set up ${esc(a.name)}">${markup}</button>`
+    const setup = a.provider === 'Codex' && window.desktop?.codexConnectionStatus ? 'data-codex-setup'
+      : cli && window.desktop?.[cli.check] ? `data-cli-setup="${esc(a.provider)}" ${cli.setupAttribute}`
+      : server && window.desktop?.agentServerConfig ? `data-agent-server-setup="${esc(a.provider)}"` : '';
+    return setup
+      ? `<button class="agent-row agent-setup-row" type="button" ${setup} title="${esc(title)}" aria-label="Set up ${esc(a.name)}">${markup}</button>`
       : `<div class="agent-row" title="${esc(title)}">${markup}</div>`;
   }).join('');
 }
@@ -364,16 +422,31 @@ function mediaCard(node, artifact, item = null) {
 }
 
 function providerGlyph(agent) {
-  return agent?.provider === 'Codex' ? 'codex' : 'agent-in';
+  if (agent?.provider === 'Codex') return 'codex';
+  if (agent?.provider === 'OpenCode') return 'opencode';
+  if (agent?.provider === 'GitHub Copilot') return 'copilot';
+  if (agent?.provider === 'Hermes Agent') return 'hermes';
+  if (agent?.provider === 'OpenClaw') return 'openclaw';
+  if (agent?.provider === 'Antigravity') return 'antigravity';
+  if (agent?.provider === 'Cursor') return 'cursor';
+  if (claudeDraft(agent)) return 'claude-code';
+  return 'agent-in';
 }
+
+function claudeDraft(agent) { return ['Claude', 'Claude Code'].includes(agent?.provider); }
 
 function providerIcon(agent, className) {
   const glyph = providerGlyph(agent);
-  return `<span class="${className}${glyph === 'codex' ? ' has-codex' : ''}">${icon(glyph)}</span>`;
+  return `<span class="${className}${glyph !== 'agent-in' ? ` has-${glyph}` : ''}">${icon(glyph)}</span>`;
 }
 
 function pickerValue(label) {
   return `<span class="agent-picker-value">${esc(label)}</span>${icon('chevron')}`;
+}
+
+function providerSetting(attribute, key, label, value, disabled) {
+  return `<button type="button" class="agent-setting agent-model agent-picker" ${attribute}="${key}"
+    aria-haspopup="menu" aria-expanded="false"${disabled}><span class="agent-setting-label">${label}</span>${pickerValue(value)}</button>`;
 }
 
 function modelLabel(id) {
@@ -389,6 +462,263 @@ function codexSettings(node, agent) {
   const permissions = Object.fromEntries(permissionChoices.map(({ key, options }) => [key,
     Object.hasOwn(options, customPermissions?.[key]) ? customPermissions[key] : defaults[key]]));
   return { model, effort, approvalMode:mode, customPermissions:permissions };
+}
+
+function openCodeSettings(node, agent) {
+  if (agent?.provider !== 'OpenCode') return undefined;
+  const { model = '', agent:mode = '', variant = '' } = node.openCodeSettings || {};
+  return { model, agent:mode, variant };
+}
+
+function openCodeChoices(settings, catalog, key) {
+  if (key === 'agent') return catalog?.agents || openCodeModes;
+  if (key === 'model') return catalog?.models || [];
+  const variants = catalog?.models.find(model => model.id === settings.model)?.variants || [];
+  return variants.map(id => ({ id, name:id }));
+}
+
+function openCodeLabel(settings, catalog, key) {
+  const value = settings[key];
+  return value ? openCodeChoices(settings, catalog, key).find(choice => choice.id === value)?.name || value : 'Default';
+}
+
+function copilotSettings(node, agent) {
+  if (agent?.provider !== 'GitHub Copilot') return undefined;
+  const { model = '', mode = '', effort = '', permissions = '' } = node.copilotSettings || {};
+  return { model, mode, effort, permissions };
+}
+
+function copilotChoices(key, catalog) {
+  if (key === 'mode') return copilotModes;
+  if (key === 'permissions') return copilotPermissions;
+  const options = key === 'model' ? catalog?.models || []
+    : (catalog?.efforts || []).map(id => ({ id, name:reasoningLabels[id] || id }));
+  return [{ id:'', name:'Default' }, ...options];
+}
+
+function copilotLabel(settings, key, catalog) {
+  const value = settings[key];
+  if (!value && key === 'model' && catalog?.currentModel) {
+    return `Default · ${catalog.models.find(model => model.id === catalog.currentModel)?.name || catalog.currentModel}`;
+  }
+  return copilotChoices(key, catalog).find(option => option.id === value)?.name || reasoningLabels[value] || value;
+}
+
+function serverSettings(node, agent) {
+  if (!serverSetups.has(agent?.provider)) return undefined;
+  const { model = '', effort = '', agent:target = '', session = '' } = node.serverSettings || {};
+  return { model, effort, agent:target, session };
+}
+
+function serverChoices(key, catalog) {
+  if (key === 'effort') return [{ id:'', name:'Default' }, ...hermesEfforts.map(id => ({ id, name:reasoningLabels[id] }))];
+  if (key === 'session') return serverSessions;
+  return [{ id:'', name:'Default' }, ...(catalog || [])];
+}
+
+function serverLabel(key, settings, catalog) {
+  const value = settings[key];
+  const entry = serverChoices(key, catalog).find(option => option.id === value);
+  if (entry) return entry.name;
+  if (key === 'model') {
+    try { const [vendor, model] = JSON.parse(value); return `${model} · ${vendor}`; } catch { /* Use the stored ID. */ }
+  }
+  return value;
+}
+
+function settingsMenu(anchor, node, stateKey, key, base, options, extra = []) {
+  const graph = project();
+  openMenu([...options.map(option => ({
+    icon:/permission/i.test(key) ? 'settings' : 'chat-agent', label:option.name, selected:base[key] === option.id,
+    action:() => {
+      if (base[key] === option.id) return;
+      rememberUndo(graph, captureFields(node, [stateKey]));
+      node[stateKey] = { ...base, [key]:option.id };
+      persist();
+      renderCanvas();
+      const attribute = { serverSettings:'data-server-setting', streamSettings:'data-stream-setting', claudeSettings:'data-claude-setting' }[stateKey];
+      nodeChip(node.id)?.closest('.node')?.querySelector(`[${attribute}="${key}"]`)?.focus({ preventScroll:true });
+    }
+  })), ...extra], 0, 0, anchor);
+}
+
+async function showServerPicker(anchor, node, agent, key) {
+  const graph = project();
+  const provider = agent?.provider;
+  const settings = serverSettings(node, agent);
+  if (!settings || anchor.getAttribute('aria-busy') === 'true') return;
+  const usesCatalog = ['model','agent'].includes(key);
+  let catalog = serverCatalogs.get(provider)?.items;
+  if (usesCatalog && availableServers.has(provider) && Date.now() - (serverCatalogs.get(provider)?.time || 0) > 30000) {
+    const label = anchor.querySelector('.agent-picker-value');
+    anchor.setAttribute('aria-busy', 'true');
+    label.textContent = 'Loading…';
+    catalog = await window.desktop?.agentServerCatalog?.(provider).catch(() => []);
+    if (catalog) serverCatalogs.set(provider, { items:catalog, time:Date.now() });
+    label.textContent = serverLabel(key, settings, catalog);
+    anchor.removeAttribute('aria-busy');
+    if (!anchor.isConnected || graph !== project() || document.activeElement !== anchor) return;
+  }
+  const choices = serverChoices(key, catalog);
+  if (!choices.some(choice => choice.id === settings[key])) choices.push({ id:settings[key], name:serverLabel(key, settings, catalog) });
+  const extra = usesCatalog && !availableServers.has(provider)
+    ? [{ icon:'settings', label:`Connect ${provider}`, selected:false, action:() => openServerSetup(provider) }] : [];
+  settingsMenu(anchor, node, 'serverSettings', key, settings, choices, extra);
+}
+
+function showClaudePicker(anchor, node, key) {
+  const choices = claudeChoices[key].map(([id,name]) => ({ id, name }));
+  const settings = { model:'', effort:'', permissions:'', ...node.claudeSettings };
+  settingsMenu(anchor, node, 'claudeSettings', key, settings, choices);
+}
+
+function streamSettings(node, agent) {
+  if (!streamFields.has(agent?.provider)) return undefined;
+  const { model = '', mode = '', effort = '', agent:profile = '', sandbox = '' } = node.streamSettings || {};
+  return { model, mode, effort, agent:profile, sandbox };
+}
+
+function streamChoices(provider, key, catalog) {
+  if (key === 'model' || key === 'agent') return [{ id:'', name:'Default' }, ...(catalog?.[key === 'model' ? 'models' : 'agents'] || [])];
+  const options = key === 'mode' ? streamModes[provider] : key === 'effort'
+    ? ['', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => [id,reasoningLabels[id]])
+    : [['','CLI default'],['enabled','Enabled']];
+  return options.map(([id,name]) => ({ id, name }));
+}
+
+function streamLabel(provider, key, settings, catalog) {
+  return streamChoices(provider, key, catalog).find(option => option.id === settings[key])?.name || settings[key];
+}
+
+function setStreamModel(node, settings, provider) {
+  const graph = project();
+  modal(`<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header"><h2 id="modalTitle">${esc(provider)} model</h2>
+      <button class="icon-button" type="button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <form id="streamModelForm"><label class="form-label" for="streamModelId">Model ID</label>
+      <input id="streamModelId" class="form-input" autofocus value="${esc(settings.model)}" maxlength="156" />
+      <div class="modal-actions"><button type="button" class="secondary-button" data-close-modal>Cancel</button>
+        <button type="submit" class="header-button primary">Save</button></div>
+    </form></div>`);
+  const field = $('#streamModelId');
+  field.addEventListener('input', () => field.setCustomValidity(''));
+  $('#streamModelForm').addEventListener('submit', event => {
+    event.preventDefault();
+    const model = field.value.trim();
+    if (model && !/^[a-z0-9][\w./:+-]{0,155}$/i.test(model)) {
+      field.setCustomValidity('Enter a valid model ID.');
+      field.reportValidity();
+      return;
+    }
+    if (model !== settings.model) {
+      rememberUndo(graph, captureFields(node, ['streamSettings']));
+      node.streamSettings = { ...settings, model };
+      persist();
+      renderCanvas();
+    }
+    closeModal();
+    nodeChip(node.id)?.closest('.node')?.querySelector('[data-stream-setting="model"]')?.focus({ preventScroll:true });
+  });
+}
+
+async function showStreamPicker(anchor, node, agent, key) {
+  const graph = project();
+  const provider = agent?.provider;
+  const settings = streamSettings(node, agent);
+  if (!settings || anchor.getAttribute('aria-busy') === 'true') return;
+  const usesCatalog = ['model','agent'].includes(key);
+  let catalog = streamCatalogs.get(provider)?.data;
+  if (usesCatalog && availableClis.has(provider) && Date.now() - (streamCatalogs.get(provider)?.at || 0) > 30000) {
+    const field = anchor.querySelector('.agent-picker-value');
+    anchor.setAttribute('aria-busy', 'true');
+    field.textContent = 'Loading…';
+    catalog = await window.desktop[cliSetups.get(provider).catalog]().catch(() => null);
+    if (catalog) streamCatalogs.set(provider, { data:catalog, at:Date.now() });
+    field.textContent = streamLabel(provider, key, settings, catalog);
+    anchor.removeAttribute('aria-busy');
+    if (!anchor.isConnected || graph !== project() || document.activeElement !== anchor) return;
+  }
+  const choices = streamChoices(provider, key, catalog);
+  if (!choices.some(choice => choice.id === settings[key])) choices.push({ id:settings[key], name:settings[key] });
+  const extra = usesCatalog && choices.length < 2 && window.desktop?.[cliSetups.get(provider).check]
+    ? [{ icon:'settings', label:`Set up ${provider}`, selected:false, action:() => openCliSetup(provider) }] : [];
+  if (key === 'model') extra.push({ icon:'settings', label:'Set model ID…', selected:false, action:() => setStreamModel(node, settings, provider) });
+  settingsMenu(anchor, node, 'streamSettings', key, settings, choices, extra);
+}
+
+async function showCopilotPicker(anchor, node, agent, key) {
+  const graph = project();
+  const settings = copilotSettings(node, agent);
+  if (!settings || anchor.getAttribute('aria-busy') === 'true') return;
+  let catalog = copilotCatalogs.get(settings.model)?.data;
+  if (['model','effort'].includes(key) && Date.now() - (copilotCatalogs.get(settings.model)?.at || 0) > 30000) {
+    const value = anchor.querySelector('.agent-picker-value');
+    anchor.setAttribute('aria-busy', 'true');
+    value.textContent = 'Loading…';
+    catalog = await window.desktop?.copilotCatalog?.(settings.model).catch(() => null);
+    if (catalog) copilotCatalogs.set(settings.model, { at:Date.now(), data:catalog });
+    anchor.removeAttribute('aria-busy');
+    value.textContent = copilotLabel(settings, key, catalog);
+    if (!anchor.isConnected || graph !== project() || document.activeElement !== anchor) return;
+  }
+  const choices = [...copilotChoices(key, catalog)];
+  if (settings[key] && !choices.some(option => option.id === settings[key])) {
+    choices.push({ id:settings[key], name:copilotLabel(settings, key, catalog) });
+  }
+  const items = choices.map(option => ({
+    icon:key === 'permissions' ? 'settings' : 'chat-agent', label:option.name, selected:settings[key] === option.id,
+    action:() => {
+      if (settings[key] === option.id) return;
+      rememberUndo(graph, captureFields(node, ['copilotSettings']));
+      node.copilotSettings = { ...settings, [key]:option.id };
+      if (key === 'model') node.copilotSettings.effort = '';
+      persist();
+      renderCanvas();
+      nodeChip(node.id)?.closest('.node')?.querySelector(`[data-copilot-setting="${key}"]`)?.focus({ preventScroll:true });
+    }
+  }));
+  if (catalog?.needsSignIn && ['model','effort'].includes(key)) {
+    items.push({ icon:'copilot', label:'Sign in to GitHub', selected:false, action:() => openCliSetup('GitHub Copilot') });
+  }
+  openMenu(items, 0, 0, anchor);
+}
+
+async function showOpenCodePicker(anchor, node, agent, key) {
+  if (anchor.getAttribute('aria-busy') === 'true') return;
+  const graph = project();
+  const settings = openCodeSettings(node, agent);
+  if (!settings) return;
+  const field = anchor.querySelector('.agent-picker-value');
+  anchor.setAttribute('aria-busy', 'true');
+  field.textContent = 'Loading…';
+  const root = graphOwner(graph);
+  let catalog = openCodeCatalogs.get(graph);
+  try {
+    if (!catalog || Date.now() - catalog.fetchedAt > 30000) {
+      const result = await window.desktop?.openCodeCatalog?.({ projectId:root.id, graphId:graph.id, folder:root.folder });
+      if (result) {
+        catalog = { ...result, fetchedAt:Date.now() };
+        openCodeCatalogs.set(graph, catalog);
+      }
+    }
+  } catch { /* Show the default selection when the local catalog is unavailable. */ }
+  anchor.removeAttribute('aria-busy');
+  field.textContent = openCodeLabel(settings, catalog, key);
+  if (!anchor.isConnected || graph !== project() || document.activeElement !== anchor) return;
+  const options = [{ id:'', name:'Default' }, ...openCodeChoices(settings, catalog, key)];
+  if (settings[key] && !options.some(option => option.id === settings[key])) options.push({ id:settings[key], name:settings[key] });
+  openMenu(options.map(option => ({
+    icon:key === 'agent' ? 'agent-in' : 'chat-agent', label:option.name, selected:settings[key] === option.id,
+    action:() => {
+      if (settings[key] === option.id) return;
+      rememberUndo(graph, captureFields(node, ['openCodeSettings']));
+      node.openCodeSettings = { ...settings, [key]:option.id };
+      if (key === 'model') node.openCodeSettings.variant = '';
+      persist();
+      renderCanvas();
+      nodeChip(node.id)?.closest('.node')?.querySelector(`[data-opencode-setting="${key}"]`)?.focus({ preventScroll:true });
+    }
+  })), 0, 0, anchor);
 }
 
 function agentIterations(value) {
@@ -413,12 +743,13 @@ function agentCard(node) {
   const agent = state.agents.find(item => item.id === node.agentId);
   const disabled = activeAgentRuns.has(node) ? ' disabled' : '';
   const count = agentIterations(node.iterations);
+  const draft = claudeDraft(agent);
   const body = `<div class="node-card agent-card" data-drag-node="${esc(node.id)}">
     ${providerIcon(agent, 'agent-badge')}
-    <button type="button" class="agent-picker" data-agent-choice aria-haspopup="menu" aria-expanded="false"${disabled}>
+    <button type="button" class="agent-picker" data-agent-choice title="${esc(agent?.name || 'Choose an agent')}" aria-haspopup="menu" aria-expanded="false"${disabled}>
       ${pickerValue(agent?.name || 'Choose an agent')}
     </button>
-    <button type="button" class="agent-run" data-run-node="${esc(node.id)}"${disabled || (!agent ? ' disabled' : '')}><span>Run</span>${icon('send')}</button>
+    <button type="button" class="agent-run" data-run-node="${esc(node.id)}"${disabled || (!agent || draft ? ' disabled' : '')}><span>${draft ? 'Draft' : 'Run'}</span>${draft ? '' : icon('send')}</button>
   </div>`;
   const iterations = `<div class="agent-setting agent-iterations">
     <span class="agent-setting-label">Iterations</span>
@@ -428,6 +759,48 @@ function agentCard(node) {
       <button type="button" data-iteration-step="1" aria-label="Increase iterations"${disabled || (count === Number.MAX_SAFE_INTEGER ? ' disabled' : '')}>${icon('plus')}</button>
     </div>
   </div>`;
+  const openCode = openCodeSettings(node, agent);
+  if (openCode) {
+    const catalog = openCodeCatalogs.get(project());
+    const setting = (key, label) => `<button type="button" class="agent-setting agent-model agent-picker"
+      data-opencode-setting="${key}" aria-haspopup="menu" aria-expanded="false"${disabled}>
+      <span class="agent-setting-label">${label}</span>${pickerValue(openCodeLabel(openCode, catalog, key))}
+    </button>`;
+    return `${body}<div class="agent-settings">
+      ${setting('model', 'Model')}${setting('agent', 'Mode')}
+      ${openCode.variant || openCodeChoices(openCode, catalog, 'variant').length ? setting('variant', 'Variant') : ''}${iterations}
+    </div>`;
+  }
+  const copilot = copilotSettings(node, agent);
+  if (copilot) {
+    const catalog = copilotCatalogs.get(copilot.model)?.data;
+    const fields = Object.entries(copilotLabels).map(([key, label]) =>
+      `<button type="button" class="agent-setting agent-model agent-picker" data-copilot-setting="${key}"
+        aria-haspopup="menu" aria-expanded="false"${disabled}><span class="agent-setting-label">${label}</span>
+        ${pickerValue(copilotLabel(copilot, key, catalog))}</button>`).join('');
+    return `${body}<div class="agent-settings">${fields}${iterations}</div>`;
+  }
+  const server = serverSettings(node, agent);
+  if (server) {
+    const provider = agent.provider;
+    const catalog = serverCatalogs.get(provider)?.items;
+    const fields = Object.entries(serverSetups.get(provider).fields).map(([key,label]) =>
+      providerSetting('data-server-setting', key, label, serverLabel(key, server, catalog), disabled)).join('');
+    return `${body}<div class="agent-settings">${fields}${iterations}</div>`;
+  }
+  const stream = streamSettings(node, agent);
+  if (stream) {
+    const provider = agent.provider;
+    const catalog = streamCatalogs.get(provider)?.data;
+    const fields = Object.entries(streamFields.get(provider)).map(([key,label]) => providerSetting('data-stream-setting', key, label,
+      streamLabel(provider, key, stream, catalog), disabled)).join('');
+    return `${body}<div class="agent-settings">${fields}${iterations}</div>`;
+  }
+  if (draft) {
+    const fields = Object.entries(claudeLabels).map(([key,label]) => providerSetting('data-claude-setting', key, label,
+      claudeChoices[key].find(([id]) => id === (node.claudeSettings?.[key] || ''))?.[1] || 'Default', disabled)).join('');
+    return `${body}<div class="agent-settings">${fields}${iterations}</div>`;
+  }
   const settings = codexSettings(node, agent);
   if (!settings) return agent ? `${body}<div class="agent-settings">${iterations}</div>` : body;
   const efforts = modelEfforts(settings.model);
@@ -470,7 +843,10 @@ function changeAgentSetting(control, value = control.value) {
     persist();
     renderCanvas();
     const inspector = $('#inspectAgent');
-    if (inspector && node === currentNode()) inspector.querySelector('.agent-picker-value').textContent = agent.name;
+    if (inspector && node === currentNode()) {
+      showInspector();
+      if (inInspector) $('#inspectAgent')?.focus({ preventScroll:true });
+    }
     if (!inInspector) nodeChip(node.id)?.closest('.node').querySelector('[data-agent-choice]').focus({ preventScroll: true });
     return;
   }
@@ -697,12 +1073,118 @@ function nodeMarkup(node, numbers) {
 }
 
 const feedWidths = new WeakMap();
+const collisionSizes = new Map();
+const pendingCollisions = new Set();
+const separationAnimations = new Map();
+const reducedCanvasMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let collisionGraph;
+let collisionTimer;
+let separationFrame;
+
+function collisionBounds(article) {
+  const bounds = nodeBounds(article);
+  const heading = article.querySelector(':scope > .node-header > :is(.node-chip, .comment-text)');
+  if (article.classList.contains('visual-list')) {
+    const widths = [...article.querySelectorAll(':scope > .visual-grid > .result-row')].map(row => {
+      const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+      return [...row.children].reduce((width, entry, index) => {
+        const style = getComputedStyle(entry);
+        return width + entry.offsetWidth - parseFloat(style.paddingInlineStart) - parseFloat(style.paddingInlineEnd) + (index ? gap : 0);
+      }, 0);
+    });
+    // List actions widen rows on hover. Only the cards themselves take up canvas space.
+    bounds.width = Math.max(heading?.offsetWidth || 0, ...widths);
+  } else if (heading) {
+    const bodyWidths = [...article.querySelectorAll(':scope > :is(.node-card, .list-add, .result-footer)')].map(card => card.offsetWidth);
+    bounds.width = Math.max(heading.offsetWidth, ...bodyWidths);
+  }
+  return bounds;
+}
+
+function recordCollisionSize(article) {
+  if (article.matches('.comment, .note')) return false;
+  const { id, width, height } = collisionBounds(article);
+  const previous = collisionSizes.get(id);
+  if (previous && Math.abs(previous.width - width) <= 1 && Math.abs(previous.height - height) <= 1) return false;
+  collisionSizes.set(id, { width, height });
+  pendingCollisions.add(id);
+  return true;
+}
+
+function scheduleCollisionCheck() {
+  clearTimeout(collisionTimer);
+  if (!pendingCollisions.size || pointerMode) return;
+  collisionTimer = setTimeout(() => {
+    if (pointerMode || collisionGraph !== project()) return;
+    const changed = [...pendingCollisions];
+    pendingCollisions.clear();
+    const displaced = resolveCanvasOverlaps(changed);
+    if (!displaced.length) return;
+    rememberGeometry(collisionGraph, displaced);
+    persist();
+  }, 140);
+}
+
+function renderSeparationFrame() {
+  separationFrame = null;
+  for (const [article, animation] of separationAnimations) {
+    if (!article.isConnected || animation.playState !== 'running') separationAnimations.delete(article);
+  }
+  renderEdges();
+  if (separationAnimations.size) separationFrame = requestAnimationFrame(renderSeparationFrame);
+}
+
+function resolveCanvasOverlaps(changed, group = []) {
+  if (!changed.length) return [];
+  const articles = [...dom.nodes.children].filter(article => !article.matches('.comment, .note'));
+  const boxes = articles.map(collisionBounds).filter(box => box.width > 0 && box.height > 0);
+  const positions = separateNodes(boxes, changed, group);
+  if (!positions.size) return [];
+  const graph = project();
+  const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+  const before = captureGeometry([...positions.keys()].map(id => nodes.get(id)));
+  const surface = dom.surface.getBoundingClientRect();
+  const { zoom } = graph.view;
+  const moves = articles.filter(article => positions.has(article.dataset.node)).map(article => {
+    const bounds = article.getBoundingClientRect();
+    return { article, x: (bounds.left - surface.left) / zoom, y: (bounds.top - surface.top) / zoom };
+  });
+  for (const { article, x, y } of moves) {
+    const id = article.dataset.node;
+    const destination = positions.get(id);
+    Object.assign(nodes.get(id), destination);
+    separationAnimations.get(article)?.cancel();
+    separationAnimations.delete(article);
+    article.style.left = `${destination.x}px`;
+    article.style.top = `${destination.y}px`;
+    if (!reducedCanvasMotion.matches) {
+      const animation = article.animate([
+        { transform:`translate(${x - destination.x}px, ${y - destination.y}px)` },
+        { transform:'none' }
+      ], { duration:580, easing:'cubic-bezier(.28,.13,.25,1)' });
+      separationAnimations.set(article, animation);
+    }
+  }
+  if (separationAnimations.size && !separationFrame) separationFrame = requestAnimationFrame(renderSeparationFrame);
+  else if (!separationAnimations.size) renderEdges();
+  return before;
+}
+
 const nodeSizeObserver = new ResizeObserver(entries => {
   const progressing = new Set();
+  let changed = false;
   for (const { target, borderBoxSize } of entries) {
     const result = target.closest('.visual-list.has-result-progress');
     if (result) progressing.add(result);
-    if (target.matches('.node.comment')) { positionCommentPointer(target); continue; }
+    if (target.classList.contains('node')) {
+      if (target.classList.contains('comment')) positionCommentPointer(target);
+      if (recordCollisionSize(target)) changed = true;
+      continue;
+    }
+    if (target.classList.contains('node-chip')) {
+      if (recordCollisionSize(target.closest('.node'))) changed = true;
+      continue;
+    }
     if (!target.classList.contains('result-entry')) continue;
     const toggle = target.querySelector('[data-feed-toggle]');
     if (!toggle) continue;
@@ -712,6 +1194,7 @@ const nodeSizeObserver = new ResizeObserver(entries => {
     syncFeedToggle(toggle);
   }
   progressing.forEach(fitResultProgress);
+  if (changed) scheduleCollisionCheck();
   renderEdges();
 });
 
@@ -809,12 +1292,18 @@ function showMediaResolution(node, width, height) {
   label.hidden = false;
 }
 
-function renderCanvas() {
+function renderCanvas({ keepCollisionPositions = false } = {}) {
   if (contextMenuAnchor) closeMenu();
   nodeSizeObserver.disconnect();
   const previousMedia = new Map([...dom.nodes.querySelectorAll('[data-media-path]')].map(card =>
     [card.dataset.mediaKey, card]));
   const graph = project();
+  if (collisionGraph !== graph || keepCollisionPositions) {
+    collisionGraph = graph;
+    collisionSizes.clear();
+    pendingCollisions.clear();
+    clearTimeout(collisionTimer);
+  }
   const numbers = agentNumbers(graph);
   dom.nodes.innerHTML = graph.nodes.map(node => nodeMarkup(node, numbers)).join('');
   syncMediaCards(dom.nodes, previousMedia, (card, video) => {
@@ -849,7 +1338,11 @@ function renderCanvas() {
     if (img.complete) fit();
     else img.addEventListener('load', fit, { once:true });
   }
-  dom.nodes.querySelectorAll('.node, .result-entry').forEach(el => nodeSizeObserver.observe(el, { box:'border-box' }));
+  if (keepCollisionPositions) {
+    for (const article of dom.nodes.children) recordCollisionSize(article);
+    pendingCollisions.clear();
+  }
+  dom.nodes.querySelectorAll('.node, .node-chip, .result-entry').forEach(el => nodeSizeObserver.observe(el, { box:'border-box' }));
   applyView();
 }
 
@@ -1015,7 +1508,17 @@ function applyView() {
   dom.stage.style.setProperty('--canvas-zoom', v.zoom);
   dotGrid.setView(v);
   $('#zoomLabel').textContent = `${Math.round(v.zoom * 100)}%`;
+  renderAlignmentGuides(pointerMode?.type === 'node' ? pointerMode.alignment : null, v);
   renderEdges();
+}
+
+function renderAlignmentGuides(alignment, view) {
+  for (const [axis, id] of [['x', '#alignmentGuideX'], ['y', '#alignmentGuideY']]) {
+    const guide = $(id);
+    const match = alignment?.[axis];
+    guide.hidden = !match?.locked;
+    if (!guide.hidden) guide.style[axis === 'x' ? 'left' : 'top'] = `${Math.round(match.value * view.zoom + view[axis])}px`;
+  }
 }
 
 function worldPoint(clientX, clientY) {
@@ -1191,16 +1694,24 @@ function openMenu(items, clientX, clientY, anchor = null) {
     menu.classList.add('agent-choice-menu');
     menu.id = 'agentChoiceMenu';
     menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', formLabel || (anchor.hasAttribute('data-codex-model') ? 'Models'
+    const openCodeMenu = { model:'OpenCode models', agent:'OpenCode modes', variant:'OpenCode variants' }[anchor.dataset.opencodeSetting];
+    const copilotMenu = copilotLabels[anchor.dataset.copilotSetting];
+    const providerMenu = anchor.matches('[data-server-setting], [data-stream-setting], [data-claude-setting]') ? anchor.querySelector('.agent-setting-label')?.textContent : '';
+    menu.setAttribute('aria-label', formLabel || openCodeMenu || (copilotMenu ? `Copilot ${copilotMenu.toLowerCase()}` : '') || providerMenu || (anchor.hasAttribute('data-codex-model') ? 'Models'
       : anchor.hasAttribute('data-codex-approval') ? 'Permission modes' : 'Agents'));
+    if (anchor.closest('.node.agent')) {
+      menu.classList.add('canvas-agent-menu');
+      menu.style.setProperty('--menu-zoom', project().view.zoom);
+    }
   }
   menu.innerHTML = items.map((item, i) => item.divider ? '<div class="menu-divider"></div>'
     : `<button type="button" class="menu-item ${item.danger ? 'danger' : ''}" data-menu-index="${i}"
-      ${anchor ? `role="menuitemradio" aria-checked="${item.selected}" tabindex="-1"` : ''}>${icon(item.icon)}<span class="menu-label">${esc(item.label)}</span>${anchor && item.selected ? `<span class="menu-tick">${icon('check')}</span>` : ''}</button>`).join('');
+      ${anchor ? `role="menuitemradio" aria-checked="${item.selected}" tabindex="-1"` : ''}><span class="menu-glyph">${icon(item.icon)}</span><span class="menu-label">${esc(item.label)}</span>${anchor && item.selected ? `<span class="menu-tick">${icon('check')}</span>` : ''}</button>`).join('');
   (anchor?.closest('.modal') || document.body).append(menu);
   let selectedButton;
   if (anchor) {
-    const bounds = anchor.getBoundingClientRect();
+    const row = anchor.hasAttribute('data-agent-choice') ? anchor.closest('.agent-card') : anchor;
+    const bounds = (row || anchor).getBoundingClientRect();
     const below = innerHeight - bounds.bottom - 16;
     const above = bounds.top - 16;
     const width = formLabel ? bounds.width : Math.max(220, Math.min(360, bounds.width));
@@ -1257,14 +1768,14 @@ function formChoice(id, label, options, value = options[0].value) {
       <span id="${id}Value">${esc(current.label)}</span>${icon('chevron')}</button>`;
 }
 
-function bindFormChoice(id, options) {
+function bindFormChoice(id, options, onChange) {
   const anchor = document.getElementById(id);
   if (!anchor) return;
   const value = document.getElementById(`${id}Value`);
   const show = () => openMenu(options.map(option => ({
     ...option,
     selected:option.value === anchor.value,
-    action:() => { anchor.value = option.value; value.textContent = option.label; }
+    action:() => { anchor.value = option.value; value.textContent = option.label; onChange?.(option.value); }
   })), 0, 0, anchor);
   anchor.addEventListener('click', () => {
     if (contextMenuAnchor === anchor) closeMenu(true);
@@ -1283,9 +1794,30 @@ function showAgentPicker(anchor) {
   const node = anchor.id === 'inspectAgent' ? currentNode()
     : project().nodes.find(item => item.id === anchor.closest('.node')?.dataset.node);
   if (!node || activeAgentRuns.has(node)) return;
+  const registeredAgent = state.agents.find(agent => agent.id === node.agentId);
+  if (anchor.dataset.streamSetting) {
+    void showStreamPicker(anchor, node, registeredAgent, anchor.dataset.streamSetting);
+    return;
+  }
+  if (anchor.dataset.serverSetting) {
+    void showServerPicker(anchor, node, registeredAgent, anchor.dataset.serverSetting);
+    return;
+  }
+  if (anchor.dataset.claudeSetting) {
+    showClaudePicker(anchor, node, anchor.dataset.claudeSetting);
+    return;
+  }
+  if (anchor.dataset.copilotSetting) {
+    void showCopilotPicker(anchor, node, registeredAgent, anchor.dataset.copilotSetting);
+    return;
+  }
+  if (anchor.dataset.opencodeSetting) {
+    void showOpenCodePicker(anchor, node, registeredAgent, anchor.dataset.opencodeSetting);
+    return;
+  }
   const isModel = anchor.hasAttribute('data-codex-model');
   const isApproval = anchor.hasAttribute('data-codex-approval');
-  const userSettings = codexSettings(node, state.agents.find(agent => agent.id === node.agentId));
+  const userSettings = codexSettings(node, registeredAgent);
   const current = isModel ? userSettings?.model || '' : isApproval ? userSettings?.approvalMode : node.agentId;
   const options = isApproval ? Object.entries(approvalModes).map(([id, name]) => ({ id, name })) : isModel
     ? [{ id:'', name:modelLabel('') }, ...codexModels]
@@ -1393,8 +1925,11 @@ function showAgentConnectionMenu(p, source, clientX, clientY, item = null) {
     toast('Add an agent in the sidebar.');
     return;
   }
+  const artifact = inputArtifact(source, p, item) || { kind:outputKind(source) };
+  const agents = state.agents.filter(agent => !agentInputProblem(agent.provider, artifact, serverEndpoints.get(agent.provider)));
+  if (!agents.length) { toast('No agent can receive this output.'); return; }
   const point = worldPoint(clientX, clientY);
-  openMenu(state.agents.map(agent => ({
+  openMenu(agents.map(agent => ({
     icon: providerGlyph(agent),
     label: agent.name,
     action: () => {
@@ -1471,18 +2006,29 @@ function setSelected(ids, clearItem = ids.length > 0) {
 function showInspector() {
   dom.stage.querySelector('.inspector-mini')?.remove();
   const node = currentNode(); if (!node) return;
+  const agent = state.agents.find(item => item.id === node.agentId);
+  const provider = agent?.provider;
+  const endpoint = serverEndpoints.get(provider);
+  const chooseImageMode = node.type === 'agent' && agentCanReadLocalInputs(provider, endpoint) && !imageInputAsFile(provider, endpoint);
   const card = document.createElement('div'); card.className = 'inspector-mini';
   const name = `<label class="form-label" for="inspectTitle">Name</label><input id="inspectTitle" class="form-input" value="${esc(node.space?.name || (node.type === 'agent' && !node.customTitle ? '' : node.title))}"/>`;
   const fields = node.type === 'agent'
     ? `${name}<label class="form-label" for="inspectAgent">Agent</label>
       <button type="button" id="inspectAgent" class="form-select agent-picker" aria-haspopup="menu" aria-expanded="false"
-        ${activeAgentRuns.has(node) ? 'disabled' : ''}>${pickerValue(state.agents.find(agent => agent.id === node.agentId)?.name || 'Choose an agent')}</button>
+        ${activeAgentRuns.has(node) ? 'disabled' : ''}>${pickerValue(agent?.name || 'Choose an agent')}</button>
       <label class="form-label" for="inspectInstruction">Instruction</label>
-      <input id="inspectInstruction" class="form-input" value="${esc(node.instruction || '')}" placeholder="What should this agent do?"/>`
+      <input id="inspectInstruction" class="form-input" value="${esc(node.instruction || '')}" placeholder="What should this agent do?"/>
+      ${chooseImageMode ? formChoice('inspectImageInputMode', 'Images', imageInputChoices, node.imageInputMode) : ''}`
     : name;
   card.innerHTML = `<div class="inspector-mini-head"><span>Node settings</span><button class="icon-button" data-inspector-close aria-label="Close">${icon('close')}</button></div>
     ${fields}<button class="danger-button" data-delete-node="${esc(node.id)}">Delete node</button>`;
   dom.stage.append(card);
+  if (chooseImageMode) bindFormChoice('inspectImageInputMode', imageInputChoices, value => {
+    if ((node.imageInputMode || 'auto') === value) return;
+    rememberUndo(project(), captureFields(node, ['imageInputMode']));
+    node.imageInputMode = value;
+    persist();
+  });
 }
 
 function inputLabel(node, graph, artifact) {
@@ -1588,17 +2134,20 @@ function closeModal() {
   closeMenu(); stopDictation(); clearInterval(voiceInterval); voiceInterval = null;
   const setup = $('#codexSetupModal');
   if (setup?.dataset.status === 'signing-in') void window.desktop.cancelCodexSignIn().catch(() => {});
-  if (setup && state.codexSetup === 'pending') { state.codexSetup = 'later'; persist(); }
+  if ($('#copilotSetupModal')?.dataset.status === 'signing-in') void window.desktop.cancelCopilotSignIn().catch(() => {});
+  if ((setup || $('#agentWelcomeModal, [data-back-to-agents]')) && state.codexSetup === 'pending') {
+    state.codexSetup = 'later'; persist();
+  }
   dom.modal.classList.add('hidden'); dom.modal.innerHTML = '';
 }
 
 function confirmStorageRemoval(label, keys, remove) {
   modal(`<div class="modal storage-removal-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-header"><h2 id="modalTitle">Remove ${esc(label)}?</h2></div>
-    <p class="modal-description">Choose whether to keep the local files. The Recycle Bin option applies to folders created by Orbit.</p>
+    <p class="modal-description">Choose whether to keep the local files. The Recycle Bin option applies to folders created by Apsis.</p>
     <div class="modal-actions remove-storage-actions">
       <button type="button" class="secondary-button" data-close-modal autofocus>Cancel</button>
-      <button type="button" class="secondary-button" id="removeFromOrbit">Remove from Orbit</button>
+      <button type="button" class="secondary-button" id="removeFromApsis">Remove from Apsis</button>
       <button type="button" class="danger-button" id="removeAndRecycle" ${window.desktop?.trashFolders ? '' : 'disabled'}>Remove and move files to Recycle Bin</button>
     </div></div>`);
   const panel = dom.modal.querySelector('.modal');
@@ -1616,7 +2165,7 @@ function confirmStorageRemoval(label, keys, remove) {
       if (result.failed) toast('Some folders could not be moved to the Recycle Bin.');
     } catch { toast('The folders could not be moved to the Recycle Bin.'); }
   }
-  panel.querySelector('#removeFromOrbit').addEventListener('click', () => void apply(false));
+  panel.querySelector('#removeFromApsis').addEventListener('click', () => void apply(false));
   panel.querySelector('#removeAndRecycle').addEventListener('click', () => void apply(true));
 }
 
@@ -1765,7 +2314,7 @@ function openProjectSettings(id) {
   const storageField = p.mainName ? `<label class="form-label" for="settingsMainName">Main canvas name</label>
     <input id="settingsMainName" class="form-input" maxlength="72" required value="${esc(p.mainName)}"/>
     <label class="form-label" for="settingsLocation">Create in</label>
-    <input id="settingsLocation" class="form-input" readonly value="${esc(p.projectParent || 'Documents / Orbit Projects')}"/>`
+    <input id="settingsLocation" class="form-input" readonly value="${esc(p.projectParent || defaultProjectLocation || 'Documents / Apsis Projects')}"/>`
     : `<label class="form-label" for="settingsFolder">Working folder</label><div class="input-with-button">
     <input id="settingsFolder" class="form-input" value="${esc(p.folder)}" placeholder="e.g. D:\\Projects\\my-project"/>
     <button class="secondary-button" id="pickFolderButton" type="button">Browse…</button></div>
@@ -1797,30 +2346,243 @@ function openProjectSettings(id) {
   $('#deleteProjectButton').addEventListener('click', () => confirmProjectRemoval(p));
 }
 function openAddAgent() {
-  const providers = ['Codex', 'Claude', 'OpenAI', 'Other'].map(label => ({ value:label, label, icon:providerGlyph({ provider:label }) }));
-  modal(`<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modal-header"><div><span class="modal-overline">AGENTS</span><h2 id="modalTitle">Add agent</h2></div><button class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div><p class="modal-description">Added agents appear in the Agent menu. Codex uses the installed CLI.</p><form id="agentForm">${formChoice('agentProvider', 'Provider', providers)}<label class="form-label" for="agentName">Agent name</label><input autofocus required maxlength="60" class="form-input" id="agentName" placeholder="e.g. Researcher"/><div class="modal-actions"><button class="secondary-button" type="button" data-close-modal>Cancel</button><button class="header-button primary" type="submit">Add</button></div></form></div>`);
+  const providers = ['Codex', ...cliSetups.keys(), ...serverSetups.keys(), 'Claude Code', 'Other'].map(label => (
+    { value:label, label, icon:providerGlyph({ provider:label }) }));
+  modal(`<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modal-header"><div><span class="modal-overline">AGENTS</span><h2 id="modalTitle">Add agent</h2></div><button class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div><form id="agentForm">${formChoice('agentProvider', 'Provider', providers)}<label class="form-label" for="agentName">Agent name</label><input autofocus required maxlength="60" class="form-input" id="agentName" placeholder="e.g. Researcher"/><div class="modal-actions"><button class="secondary-button" type="button" data-close-modal>Cancel</button><button class="header-button primary" type="submit">Add</button></div></form></div>`);
   bindFormChoice('agentProvider', providers);
   $('#agentForm').addEventListener('submit', ev => {
     ev.preventDefault();
-    state.agents.push({ id:uid('agent'), name:$('#agentName').value.trim(), provider:$('#agentProvider').value, connection:'unconfigured' });
+    const provider = $('#agentProvider').value;
+    state.agents.push({ id:uid('agent'), name:$('#agentName').value.trim(), provider, connection:'unconfigured' });
     persist();
     closeModal();
     renderSidebar();
     renderCanvas();
     toast('Agent added.');
+    const cli = cliSetups.get(provider);
+    if (cli && window.desktop?.[cli.check] && (cli.guidedSignIn || !availableClis.has(provider))) openCliSetup(provider);
+    if (serverSetups.has(provider) && window.desktop?.agentServerConfig && !availableServers.has(provider)) openServerSetup(provider);
   });
+}
+
+function updateServerAvailability(provider, status) {
+  if (status === 'ready') {
+    availableServers.add(provider);
+    if (!state.agents.some(agent => agent.provider === provider)) {
+      state.agents.push({ id:serverSetups.get(provider).id, name:provider, provider });
+      persist();
+    }
+  } else availableServers.delete(provider);
+  renderAgentList();
+}
+
+async function openServerSetup(provider) {
+  const config = serverSetups.get(provider);
+  modal(`<div id="agentServerModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header"><div class="codex-setup-heading">${providerIcon({ provider }, 'agent-icon')}<h2 id="modalTitle">${esc(provider)}</h2></div>
+      <button type="button" class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <form id="agentServerForm">
+      <label class="form-label" for="agentServerUrl">Server URL</label>
+      <input class="form-input" id="agentServerUrl" type="url" required autocomplete="off" value="${esc(config.url)}" />
+      <label class="form-label" for="agentServerToken">Access token</label>
+      <input class="form-input" id="agentServerToken" type="password" autocomplete="off" />
+      <p class="modal-description" data-agent-server-status role="status"></p>
+      <div class="modal-actions"><button type="button" class="secondary-button" data-agent-server-guide>Server setup</button>
+        <button type="submit" class="header-button primary">Connect</button></div>
+    </form></div>`);
+  const panel = $('#agentServerModal');
+  const url = panel.querySelector('#agentServerUrl');
+  const token = panel.querySelector('#agentServerToken');
+  const status = panel.querySelector('[data-agent-server-status]');
+  const connect = panel.querySelector('button[type="submit"]');
+  panel.querySelector('[data-agent-server-guide]').addEventListener('click', () => {
+    void window.desktop.openAgentServerGuide(provider).catch(() => toast(`Could not open the ${provider} guide.`));
+  });
+  panel.querySelector('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    connect.disabled = true;
+    status.textContent = `Connecting to ${provider}…`;
+    const result = await window.desktop.saveAgentServer(provider, { url:url.value, token:token.value }).catch(() => 'error');
+    const messages = { ready:`Connected to ${provider}.`, 'needs-token':'Check the access token and try again.',
+      unavailable:`Could not reach the ${provider} API. Check the server URL and API settings.`,
+      invalid:'Enter a valid HTTPS URL or a local HTTP endpoint.', 'secure-storage-unavailable':'Windows could not save the access token securely.',
+      error:'Could not save the connection.' };
+    if (['ready','unavailable','needs-token'].includes(result)) {
+      serverEndpoints.set(provider, url.value.trim());
+      serverCatalogs.delete(provider);
+      updateServerAvailability(provider, result);
+      token.value = '';
+      token.placeholder = 'Leave blank to keep the saved token';
+    }
+    status.textContent = messages[result] || messages.error;
+    connect.disabled = false;
+  });
+  const saved = await window.desktop.agentServerConfig(provider).catch(() => null);
+  if (!panel.isConnected || !saved) return;
+  url.value = saved.url;
+  serverEndpoints.set(provider, saved.url);
+  if (saved.hasToken) token.placeholder = 'Leave blank to keep the saved token';
+  if (availableServers.has(provider)) status.textContent = `Connected to ${provider}.`;
+}
+
+function updateCliAvailability(provider, status) {
+  if (status === 'ready') {
+    availableClis.add(provider);
+    if (!state.agents.some(agent => agent.provider === provider)) {
+      state.agents.push({ id:cliSetups.get(provider).id, name:provider, provider });
+      persist();
+    }
+  } else availableClis.delete(provider);
+  renderAgentList();
+}
+
+function updateCliConnection(agentId, connected) {
+  const agent = state.agents.find(item => item.id === agentId);
+  if (!cliSetups.has(agent?.provider) || (agent.connection === 'connected') === connected) return;
+  agent.connection = connected ? 'connected' : 'unconfigured';
+  renderAgentList();
+  persist();
+}
+
+function openCliSetup(provider, back) {
+  const cli = cliSetups.get(provider);
+  const guided = cli.guidedSignIn && window.desktop?.antigravityAccountStatus && window.desktop?.openAntigravitySignIn;
+  modal(`<div id="${cli.modalId}" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header"><div class="codex-setup-heading">${providerIcon({ provider }, 'agent-icon')}<h2 id="modalTitle">${esc(provider)}</h2></div>
+      <button type="button" class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <p class="modal-description" data-cli-description role="status"></p>
+    ${guided ? `<ol class="cli-sign-in-steps" data-cli-steps hidden>
+      <li><strong>Open Antigravity.</strong> In its terminal, select <strong>Google OAuth</strong> and press Enter.</li>
+      <li><strong>Continue in your browser.</strong> Choose your Google account and copy the one-time code.</li>
+      <li><strong>Return to the terminal.</strong> Paste the code and press Enter. Then return here and select <strong>Check sign-in</strong>.</li>
+    </ol>` : ''}
+    <div class="modal-actions" data-cli-actions></div></div>`);
+  const panel = document.getElementById(cli.modalId);
+  const actions = panel.querySelector('[data-cli-actions]');
+  const steps = panel.querySelector('[data-cli-steps]');
+  const dismiss = back ? 'data-back-to-agents' : 'data-close-modal';
+  const descriptions = {
+    checking:`Checking this computer for ${provider}…`,
+    ready:`Apsis found ${provider}. Agent runs and chat use the model and account configured in its CLI.`,
+    missing:`Install ${provider} for Windows or locate its command-line executable.`,
+    unavailable:`Apsis could not start ${provider}. Check the installation or locate another CLI.`,
+    'signing-in':'Finish signing in to GitHub in your browser.',
+    'checking-account':'Checking whether Antigravity is signed in…',
+    'sign-in':'Antigravity is installed. Sign in with your Google account to use it in Apsis.',
+    'opening-sign-in':'Opening the Antigravity terminal…',
+    'sign-in-open':'The Antigravity terminal is open. Follow the steps below to finish signing in.',
+    'signed-in':'Antigravity is signed in. You can choose a model and run a node to check model access.',
+    'region-unavailable':'Google reports that Antigravity is unavailable for this account in its current region.',
+    'account-unavailable':'Apsis could not verify your Antigravity account. You can open the terminal or check again.'
+  };
+  function render(status, hint) {
+    if (!panel.isConnected) return;
+    panel.dataset.status = status;
+    panel.querySelector('[data-cli-description]').textContent = hint || descriptions[status];
+    if (guided && !['missing', 'unavailable', 'checking'].includes(status)) {
+      const showSteps = ['sign-in', 'opening-sign-in', 'sign-in-open', 'account-unavailable'].includes(status);
+      steps.hidden = !showSteps;
+      const busy = ['checking-account', 'opening-sign-in'].includes(status);
+      const opening = showSteps && status !== 'sign-in-open';
+      const secondaryAction = opening ? 'check-account' : status === 'sign-in-open' ? 'open-sign-in' : 'guide';
+      const secondaryLabel = opening ? 'Check sign-in' : status === 'sign-in-open' ? 'Open again' : 'Google help';
+      actions.innerHTML = `<button type="button" class="secondary-button" ${dismiss}>${back ? 'Back' : 'Done'}</button>
+        ${busy || status === 'signed-in' ? '' : `<button type="button" class="secondary-button" data-cli-action="${secondaryAction}">${secondaryLabel}</button>
+        <button type="button" class="header-button primary" data-cli-action="${opening ? 'open-sign-in' : 'check-account'}">${opening ? 'Open Antigravity' : 'Check sign-in'}</button>`}`;
+      if (!busy) (actions.querySelector('.primary') || actions.querySelector(`[${dismiss}]`))?.focus({ preventScroll:true });
+      return;
+    }
+    if (steps) steps.hidden = true;
+    const controls = ['checking', 'signing-in'].includes(status) ? '' : status === 'ready'
+      ? `<button type="button" class="secondary-button" data-cli-action="setup">${esc(cli.setupLabel || 'Sign-in guide')}</button>`
+      : `<button type="button" class="secondary-button" data-cli-action="locate">Locate CLI…</button>
+        <button type="button" class="secondary-button" data-cli-action="install">Install ${esc(provider)}</button>
+        <button type="button" class="secondary-button" data-cli-action="retry">Check again</button>`;
+    actions.innerHTML = `${controls}<button type="button" class="header-button primary" ${dismiss}>${back ? 'Back' : status === 'signing-in' ? 'Cancel' : 'Done'}</button>`;
+    actions.querySelector('.primary')?.focus({ preventScroll:true });
+  }
+  async function checkAccount() {
+    const wasOpen = panel.dataset.status === 'sign-in-open';
+    render('checking-account');
+    const status = await window.desktop.antigravityAccountStatus().catch(() => 'unavailable');
+    if (status === 'signed-in') streamCatalogs.delete(provider);
+    if (status === 'sign-in' && wasOpen) render('sign-in-open', 'Sign-in is still pending. Finish in the terminal and then check again.');
+    else render(status === 'unavailable' ? 'account-unavailable' : status);
+  }
+  async function finish(status) {
+    if (provider === 'OpenCode') openCodeCatalogs.delete(project());
+    if (provider === 'GitHub Copilot') copilotCatalogs.clear();
+    streamCatalogs.delete(provider);
+    updateCliAvailability(provider, status);
+    if (status === 'ready' && guided) await checkAccount();
+    else render(status);
+  }
+  async function check() {
+    render('checking');
+    await finish(await window.desktop[cli.check]().catch(() => 'unavailable'));
+  }
+  actions.addEventListener('click', async event => {
+    if (back && event.target.closest('[data-back-to-agents]')) {
+      if (panel.dataset.status === 'signing-in') void window.desktop.cancelCopilotSignIn().catch(() => {});
+      back();
+      return;
+    }
+    const action = event.target.closest('[data-cli-action]')?.dataset.cliAction;
+    if (action === 'open-sign-in') {
+      render('opening-sign-in');
+      const opened = await window.desktop.openAntigravitySignIn().catch(() => false);
+      if (opened) render('sign-in-open');
+      else render('account-unavailable', 'Apsis could not open the Antigravity terminal. Try again.');
+    }
+    if (action === 'check-account') await checkAccount();
+    if (action === 'guide') await window.desktop[cli.guide]('providers').catch(() => toast(`Could not open the ${provider} guide.`));
+    if (action === 'retry') await check();
+    if (action === 'setup' && cli.signIn) {
+      render('signing-in');
+      const status = await window.desktop[cli.signIn]().catch(() => 'unavailable');
+      if (status === 'ready') copilotCatalogs.clear();
+      render('ready', status === 'ready' ? 'GitHub Copilot is signed in.' : 'Sign-in did not complete. Try signing in again.');
+    } else if (action === 'install' || action === 'setup') {
+      await window.desktop[cli.guide](action === 'setup' ? 'providers' : action).catch(() => toast(`Could not open the ${provider} guide.`));
+    }
+    if (action === 'locate') {
+      const previous = panel.dataset.status;
+      render('checking');
+      const result = await window.desktop[cli.locate]().catch(() => 'unavailable');
+      if (result === 'invalid') render(previous, `Choose ${cli.filenames}.`);
+      else if (result) await finish(result);
+      else render(previous);
+    }
+  });
+  void check();
+}
+
+function reportAgentError(error, graph) {
+  if (graph !== project()) return;
+  if (error.code === 'sign-in' && window.desktop?.antigravityAccountStatus && dom.modal.classList.contains('hidden')) {
+    openCliSetup('Antigravity');
+  } else toast(error.message);
 }
 
 const codexSetupViews = {
   checking: { text:'Checking this computer for Codex…' },
-  ready: { text:'Orbit found Codex and can use the account already signed in on this computer.', primary:'Connect Codex', action:'connect' },
-  'sign-in': { text:'Orbit found Codex. Sign in through your browser to connect your account.', primary:'Sign in to Codex', action:'sign-in' },
-  'signing-in': { text:'Finish signing in to Codex in your browser. Orbit will connect when you return.' },
-  missing: { text:'Install Codex CLI for Windows or point Orbit to your existing Codex executable.', primary:'Install Codex CLI', action:'install', locate:true, retry:true },
-  unavailable: { text:'Orbit could not check the Codex connection. Try again or locate another Codex executable.', primary:'Check again', action:'retry', locate:true }
+  ready: { text:'Apsis found Codex and can use the account already signed in on this computer.', primary:'Connect Codex', action:'connect' },
+  'sign-in': { text:'Apsis found Codex. Sign in through your browser to connect your account.', primary:'Sign in to Codex', action:'sign-in' },
+  'signing-in': { text:'Finish signing in to Codex in your browser. Apsis will connect when you return.' },
+  missing: { text:'Install Codex CLI for Windows or point Apsis to your existing Codex executable.', primary:'Install Codex CLI', action:'install', locate:true, retry:true },
+  unavailable: { text:'Apsis could not check the Codex connection. Try again or locate another Codex executable.', primary:'Check again', action:'retry', locate:true }
 };
 
-function openCodexSetup() {
+function connectCodex() {
+  state.codexSetup = 'connected';
+  codexConnected = true;
+  renderAgentList();
+  persist(true);
+  toast('Codex connected.');
+  void window.desktop.codexModels().then(models => { codexModels = models; renderCanvas(); }).catch(() => {});
+}
+
+function openCodexSetup(back) {
   modal(`<div id="codexSetupModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-header"><div class="codex-setup-heading">${providerIcon(builtInChatAgent, 'agent-icon')}<h2 id="modalTitle">Connect Codex</h2></div>
       <button type="button" class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div>
@@ -1828,31 +2590,33 @@ function openCodexSetup() {
     <div class="modal-actions" data-codex-setup-actions></div></div>`);
   const panel = $('#codexSetupModal');
   const actions = panel.querySelector('[data-codex-setup-actions]');
+  const dismiss = back ? 'data-back-to-agents' : 'data-close-modal';
   function render(status, hint) {
     if (!panel.isConnected) return;
     const view = codexSetupViews[status] || codexSetupViews.unavailable;
     panel.dataset.status = status;
     panel.querySelector('[data-codex-setup-description]').textContent = hint || view.text;
-    actions.innerHTML = `<button type="button" class="secondary-button" data-close-modal>Later</button>
+    actions.innerHTML = `<button type="button" class="secondary-button" ${dismiss}>${back ? 'Back' : 'Later'}</button>
       ${view.locate ? '<button type="button" class="secondary-button" data-codex-action="locate">Locate Codex…</button>' : ''}
       ${view.retry ? '<button type="button" class="secondary-button" data-codex-action="retry">Check again</button>' : ''}
       ${view.primary ? `<button type="button" class="header-button primary" data-codex-action="${view.action}">${view.primary}</button>` : ''}`;
-    (actions.querySelector('.primary') || actions.querySelector('[data-close-modal]'))?.focus({ preventScroll:true });
+    (actions.querySelector('.primary') || actions.querySelector(`[${dismiss}]`))?.focus({ preventScroll:true });
   }
   function connect() {
-    state.codexSetup = 'connected';
-    codexConnected = true;
-    renderAgentList();
-    closeModal();
-    persist(true);
-    toast('Codex connected.');
-    void window.desktop.codexModels().then(models => { codexModels = models; renderCanvas(); }).catch(() => {});
+    connectCodex();
+    if (back) back();
+    else closeModal();
   }
   async function check() {
     render('checking');
     render(await window.desktop.codexConnectionStatus().catch(() => 'unavailable'));
   }
   actions.addEventListener('click', async event => {
+    if (back && event.target.closest('[data-back-to-agents]')) {
+      if (panel.dataset.status === 'signing-in') void window.desktop.cancelCodexSignIn().catch(() => {});
+      back();
+      return;
+    }
     const action = event.target.closest('[data-codex-action]')?.dataset.codexAction;
     if (action === 'connect') connect();
     if (action === 'retry') await check();
@@ -1873,6 +2637,54 @@ function openCodexSetup() {
     }
   });
   void check();
+}
+
+function openAgentWelcome(discovery) {
+  modal(`<div id="agentWelcomeModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" data-status="checking">
+    <div class="modal-header"><h2 id="modalTitle">Set up agents</h2>
+      <button type="button" class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <p class="modal-description" role="status" data-welcome-description>Looking for installed agents…</p>
+    <div class="agent-welcome-list" data-welcome-agents aria-label="Agents on this computer"></div>
+    <div class="modal-actions"><button type="button" class="header-button primary" data-close-modal autofocus>Continue to canvas</button></div>
+  </div>`);
+  const panel = $('#agentWelcomeModal');
+  const rows = panel.querySelector('[data-welcome-agents]');
+  void discovery.then(detected => {
+    if (!panel.isConnected) return;
+    const installed = detected.filter(({provider, status}) => status === 'ready' || provider === 'Codex' && status === 'sign-in');
+    const agents = installed.length ? installed : [detected[0]];
+    panel.dataset.status = 'ready';
+    panel.querySelector('[data-welcome-description]').textContent = installed.length
+      ? 'Apsis found these agent tools on this computer. Choose an agent to connect or finish its setup.'
+      : 'Get started by setting up Codex. You can add more agents from the sidebar.';
+    const back = () => openAgentWelcome(discovery);
+    function renderRows() {
+      rows.innerHTML = agents.map(({provider, status}) => {
+        const codex = provider === 'Codex';
+        const connected = codex ? codexConnected : state.agents.some(a => a.provider === provider && a.connection === 'connected');
+        const signedIn = codex && status === 'ready';
+        const needsSignIn = codex && status === 'sign-in';
+        const detail = connected ? 'Connected' : signedIn ? 'Signed in on this computer'
+          : needsSignIn ? 'Sign-in needed' : codex ? 'Setup needed' : 'CLI detected';
+        const label = signedIn ? 'Connect' : needsSignIn ? 'Sign in' : 'Set up';
+        return `<div class="agent-welcome-row">
+          ${providerIcon({ provider }, 'agent-icon')}
+          <div class="agent-welcome-label"><strong>${esc(provider)}</strong><span>${detail}</span></div>
+          <span class="agent-status${connected || signedIn ? ' connected' : ''}" aria-hidden="true"></span>
+          ${codex && connected ? '' : `<button type="button" class="secondary-button" data-welcome-provider="${esc(provider)}" aria-label="${label} ${esc(provider)}">${label}</button>`}
+        </div>`;
+      }).join('');
+    }
+    renderRows();
+    rows.addEventListener('click', event => {
+      const button = event.target.closest('[data-welcome-provider]');
+      const agent = agents.find(entry => entry.provider === button?.dataset.welcomeProvider);
+      if (!agent) return;
+      if (agent.provider !== 'Codex') openCliSetup(agent.provider, back);
+      else if (agent.status !== 'ready') openCodexSetup(back);
+      else { connectCodex(); renderRows(); panel.querySelector('[autofocus]').focus({ preventScroll:true }); }
+    });
+  });
 }
 
 function reserveResult(p, node) {
@@ -1984,11 +2796,13 @@ async function runAgentIterations(node, payload, execution, report, publish) {
       execution.check();
       for (const step of response?.progress || []) reportUpdate({ kind:'status', text:String(step) });
       const artifact = responseArtifact(response);
+      updateCliConnection(payload.agentId, true);
       if (publish) publish(artifact, step + 1n < total);
       if (total === 1n) return artifact;
       if (!publish) items.push(...splitResult(artifact));
     } catch (error) {
       execution.check();
+      if (error instanceof BackendNotConnectedError || error.code === 'region-unavailable') updateCliConnection(payload.agentId, false);
       throw error;
     } finally {
       execution.step = null;
@@ -2001,6 +2815,10 @@ async function runNode(nodeId, trigger) {
   const p = project();
   const node = p.nodes.find(item => item.id === nodeId);
   if (!node || activeAgentRuns.has(node)) return;
+  if (node.type === 'agent' && claudeDraft(state.agents.find(agent => agent.id === node.agentId))) {
+    toast('Claude Code is a draft.');
+    return;
+  }
   const root = graphOwner(p);
   const inputs = p.edges.filter(edge => edge.to === nodeId).map(edge => {
     const source = p.nodes.find(item => item.id === edge.from);
@@ -2012,8 +2830,9 @@ async function runNode(nodeId, trigger) {
     toast('Run the upstream node first.');
     return;
   }
-  if (inputs.some(input => !canConnect(input.node, input.port))) {
-    toast('Connect the result to a compatible input.');
+  const issue = inputs.map(input => inputConnectionProblem(input.node, input.port, node, p, input.item)).find(Boolean);
+  if (issue) {
+    toast(issue);
     return;
   }
   activeAgentRuns.add(node);
@@ -2051,7 +2870,9 @@ async function runNode(nodeId, trigger) {
       execution.check();
       if (node.type === 'subspace') publish(await runSubspace(node, root, inputs, execution, report), false);
       else await runAgentIterations(node, { requestId:activity.id, projectId:root.id, graphId:p.id, nodeId, agentId:node.agentId,
-        provider:agent?.provider, folder:root.folder, instruction:node.instruction, inputs, codexSettings:codexSettings(node, agent) },
+        provider:agent?.provider, folder:root.folder, instruction:node.instruction, imageInputMode:node.imageInputMode, inputs,
+        codexSettings:codexSettings(node, agent), openCodeSettings:openCodeSettings(node, agent), copilotSettings:copilotSettings(node, agent),
+        serverSettings:serverSettings(node, agent), streamSettings:streamSettings(node, agent) },
       execution, report, publish);
     });
     if (!containsGraph(p)) return;
@@ -2066,7 +2887,7 @@ async function runNode(nodeId, trigger) {
       output.status = 'failed';
       output.error = err.message;
       activity.finish(err instanceof BackendNotConnectedError ? 'disconnected' : 'failed', err.message);
-      if (p === project()) toast(err.message);
+      reportAgentError(err, p);
     }
   } finally {
     delete output.startedAt;
@@ -2107,7 +2928,9 @@ async function runSubspace(node, root, inputs, execution, report) {
       if (project() === graph) renderCanvas();
       try {
         const artifact = await runAgentIterations(step, { projectId:root.id, graphId:graph.id, nodeId:step.id,
-          agentId:step.agentId, provider:agent?.provider, folder:root.folder, instruction:step.instruction, codexSettings:codexSettings(step, agent),
+          agentId:step.agentId, provider:agent?.provider, folder:root.folder, instruction:step.instruction, imageInputMode:step.imageInputMode,
+          codexSettings:codexSettings(step, agent), openCodeSettings:openCodeSettings(step, agent), copilotSettings:copilotSettings(step, agent),
+          serverSettings:serverSettings(step, agent), streamSettings:streamSettings(step, agent),
           inputs:artifacts.map((artifact, index) => ({ port:'data', artifact, label:inputLabel(sources[index], graph, artifact) })) },
         execution, update => { activity.report(update); report(update); });
         activity.finish('complete');
@@ -2152,6 +2975,7 @@ async function sendMessage() {
   const defaultKey = `agent:${fallback.id}`;
   const selected = selectedChatAgent(p);
   const target = selected || { key:defaultKey, label:fallback.name, agent:fallback };
+  if (claudeDraft(target.agent)) { toast('Claude Code is a draft.'); return; }
   const message = { id:uid('msg'), role:'user', chatAgentKey:target.key, text,
     attachments:pendingFiles.map(f => ({ name:f.name, size:f.size, type:f.type })), createdAt:new Date().toISOString() };
   const history = p.messages.filter(item => ['user', 'agent'].includes(item.role) && isChatMessageFor(item, target.key, defaultKey)).slice(-24)
@@ -2161,16 +2985,22 @@ async function sendMessage() {
   const activity = startChatActivity(p, target);
   try {
     const response = await trackAgentRequest(p, () => backend.sendMessage({ requestId:activity.id, projectId:root.id, graphId:p.id,
-      folder:root.folder, history, message, files, nodeId:target.node?.id, agentId:target.agent?.id, provider:target.agent?.provider || '',
-      codexSettings:target.node ? codexSettings(target.node, target.agent) : null, resolveAttachments:() => resolveChatAttachments(files) }, activity.report));
+      folder:root.folder, history, message, files, nodeId:target.node?.id, agentId:target.agent?.id, provider:target.agent?.provider || '', imageInputMode:target.node?.imageInputMode,
+      codexSettings:target.node ? codexSettings(target.node, target.agent) : null,
+      openCodeSettings:target.node ? openCodeSettings(target.node, target.agent) : null,
+      copilotSettings:target.node ? copilotSettings(target.node, target.agent) : null,
+      serverSettings:target.node ? serverSettings(target.node, target.agent) : null,
+      streamSettings:target.node ? streamSettings(target.node, target.agent) : null, resolveAttachments:() => resolveChatAttachments(files) }, activity.report));
     if (!containsGraph(p)) return;
     for (const step of response?.progress || []) activity.report({ kind:'status', text:String(step) });
     if (response?.text) p.messages.push({ id:uid('msg'), role:'agent', chatAgentKey:target.key,
       text:String(response.text), agentName:target.label, createdAt:new Date().toISOString() });
+    if (response?.text) updateCliConnection(target.agent?.id, true);
     activity.finish('complete');
   } catch (err) {
+    if (err instanceof BackendNotConnectedError || err.code === 'region-unavailable') updateCliConnection(target.agent?.id, false);
     activity.finish(err instanceof BackendNotConnectedError ? 'disconnected' : 'failed', err.message);
-    if (p === project()) toast(err.message);
+    reportAgentError(err, p);
   }
 }
 
@@ -2299,7 +3129,7 @@ async function readFileArtifact(file) {
   }
   if (path && window.desktop?.inspectPath) return window.desktop.inspectPath(path);
   if (window.desktop?.importClipboardFile) return window.desktop.importClipboardFile(file.name, new Uint8Array(await file.arrayBuffer()));
-  throw new Error('Open Orbit for Windows to import this file.');
+  throw new Error('Open Apsis for Windows to import this file.');
 }
 
 function placeImportedArtifacts(p, artifacts, point, destination = null) {
@@ -2671,7 +3501,7 @@ function undoCanvas(event) {
   const existing = new Set(graph.nodes.map(node => node.id));
   setSelected([...selectedNodes].filter(id => existing.has(id)));
   persist();
-  renderCanvas();
+  renderCanvas({ keepCollisionPositions:true });
   renderProjectList();
   let replacement;
   if (inspectorId && currentNode()) {
@@ -2912,6 +3742,7 @@ function onStagePointerDown(event) {
   const resizeHandle = event.target.closest('[data-resize-node]');
   if (resizeHandle) {
     const article = resizeHandle.closest('.node');
+    separationAnimations.get(article)?.finish();
     const node = project().nodes.find(item => item.id === article.dataset.node);
     const direction = resizeHandle.dataset.resizeNode;
     const [, , cursor] = resizeDirections[direction];
@@ -3158,6 +3989,9 @@ function onPointerMove(event) {
         mode.noteHint.select();
         return;
       }
+      for (const [article, animation] of separationAnimations) {
+        if (article === el || mode.members.some(member => member.node.id === article.dataset.node)) animation.finish();
+      }
       if (!selectedNodes.has(node.id)) selectNode(node.id);
       if (mode.duplicate) {
         node = duplicateNode(node, node);
@@ -3186,6 +4020,7 @@ function onPointerMove(event) {
     mode.alignment = event.altKey ? null : alignNode(proposed, targets, mode.alignment, view, {
       width: dom.stage.clientWidth, height: dom.stage.clientHeight
     }, linkedPortRails(node.id), mode.pointerSpeed);
+    renderAlignmentGuides(mode.alignment, view);
     const place = (axis) => {
       const match = mode.alignment?.[axis];
       return match?.locked ? match.position : Math.round((match?.corrected ?? proposed[axis]) * 1000) / 1000;
@@ -3213,7 +4048,8 @@ function onPointerMove(event) {
     const hit = document.elementFromPoint(event.clientX, event.clientY);
     const target = hit?.closest('[data-input-port]');
     const sourceNode = project().nodes.find(node => node.id === mode.from);
-    const compatible = target && target.dataset.chipNode !== mode.from && canConnect(sourceNode, target.dataset.inputPort);
+    const targetNode = target && project().nodes.find(node => node.id === target.dataset.chipNode);
+    const compatible = targetNode && targetNode !== sourceNode && !inputConnectionProblem(sourceNode, target.dataset.inputPort, targetNode, project(), mode.item);
     const highlighted = compatible ? target : null;
     if (mode.target !== highlighted) {
       mode.target?.classList.remove('connection-target');
@@ -3234,14 +4070,16 @@ function completeConnection(event, mode) {
   const source = p.nodes.find(n => n.id === mode.from);
   const target = hit.closest('[data-input-port]');
   if (!target) {
-    if (canConnect(source, 'data') && isBlankCanvas(hit)) {
+    if (outputKind(source) && isBlankCanvas(hit)) {
       showAgentConnectionMenu(p, source, event.clientX, event.clientY, mode.item);
     }
     return;
   }
   if (mode.from === target.dataset.chipNode) return;
-  if (!canConnect(source, target.dataset.inputPort)) {
-    toast('These ports are incompatible.');
+  const targetNode = p.nodes.find(node => node.id === target.dataset.chipNode);
+  const issue = inputConnectionProblem(source, target.dataset.inputPort, targetNode, p, mode.item);
+  if (issue) {
+    toast(issue);
     return;
   }
   const edge = { id:uid('edge'), from:mode.from, to:target.dataset.chipNode, toPort:target.dataset.inputPort,
@@ -3260,17 +4098,22 @@ function completeConnection(event, mode) {
   persist();
 }
 
-function canConnect(source, port) {
-  if (!source) return false;
-  if (port === 'input') return ['agent','subspace'].includes(source.type);
-  if (port === 'output') return Boolean(outputKind(source));
-  return port === 'data' && Boolean(outputKind(source)) && (source.type !== 'agent' || project() !== rootProject());
+function inputConnectionProblem(source, port, target, graph, item) {
+  const kind = outputKind(source);
+  const incompatible = 'These ports are incompatible.';
+  if (port === 'input') return ['agent','subspace'].includes(source?.type) ? '' : incompatible;
+  if (!kind || !['data','output'].includes(port)) return incompatible;
+  if (target?.type !== 'agent') return '';
+  const provider = state.agents.find(agent => agent.id === target.agentId)?.provider;
+  const artifact = inputArtifact(source, graph, item) || { kind };
+  return agentInputProblem(provider, artifact, serverEndpoints.get(provider), target.imageInputMode);
 }
 
 function finishPointer(event) {
   const mode = pointerMode;
   if (!mode || (event && mode.pointerId !== event.pointerId)) return;
   pointerMode = null;
+  renderAlignmentGuides(null);
   const listEdited = (mode.listItem || mode.type === 'result-item') && finishListDrag(event, mode);
   mode.preview?.remove();
   if (!listEdited) mode.listInsertion?.close();
@@ -3295,9 +4138,13 @@ function finishPointer(event) {
     }
   }
   if (!listEdited) {
-    if (mode.created) rememberInsertion(mode.graph, [mode.created]);
-    else if (mode.before) rememberGeometry(mode.graph, mode.before);
-    if (mode.type === 'resize' || (['node','pan'].includes(mode.type) && mode.moved)) persist();
+    const moved = mode.type === 'resize' || (mode.type === 'node' && mode.moved);
+    const group = mode.type === 'node' && !mode.created && mode.moved ? [mode.id, ...mode.members.map(member => member.node.id)] : [];
+    const displaced = moved && mode.graph === project() ? resolveCanvasOverlaps([mode.id, ...group], group) : [];
+    if (mode.created) rememberInsertion(mode.graph, [mode.created], displaced.filter(snapshot => snapshot.node !== mode.created));
+    else if (mode.before) rememberGeometry(mode.graph, [...mode.before,
+      ...displaced.filter(snapshot => !mode.before.some(original => original.node === snapshot.node))]);
+    if (moved || (mode.type === 'pan' && mode.moved)) persist();
   }
   if (mode.type === 'comment-pointer') {
     if (mode.moved && event?.type === 'pointerup') aimCommentPointer(event, mode, 0);
@@ -3311,6 +4158,7 @@ function finishPointer(event) {
   }
   if (dom.stage.hasPointerCapture(mode.pointerId)) dom.stage.releasePointerCapture(mode.pointerId);
   dom.stage.classList.remove('panning', 'moving-node', 'resizing', 'dragging-result', 'selecting-note-text');
+  scheduleCollisionCheck();
   dom.draft.innerHTML = '';
   const editableLabel = mode.renameTitle || mode.commentLabel;
   if (mode.type === 'node' && !mode.moved && event?.type === 'pointerup' && editableLabel?.isConnected
@@ -3489,6 +4337,10 @@ function bindEvents() {
   $('#addAgentButton').addEventListener('click', openAddAgent);
   $('#agentList').addEventListener('click', event => {
     if (event.target.closest('[data-codex-setup]')) openCodexSetup();
+    const cli = event.target.closest('[data-cli-setup]');
+    if (cli) openCliSetup(cli.dataset.cliSetup);
+    const server = event.target.closest('[data-agent-server-setup]');
+    if (server) void openServerSetup(server.dataset.agentServerSetup);
   });
   bindProjectList();
   $('#addNodeButton').addEventListener('click', event => showAddNodeMenu(event.currentTarget));
@@ -3583,7 +4435,7 @@ function bindEvents() {
       dom.stage.focus({ preventScroll:true });
       return;
     }
-    const picker = event.target.closest('[data-agent-choice], [data-codex-model], [data-codex-approval], #inspectAgent');
+    const picker = event.target.closest(agentPickerSelectors);
     if (picker && ['ArrowDown','ArrowUp'].includes(event.key)) {
       event.preventDefault();
       showAgentPicker(picker);
@@ -3606,9 +4458,11 @@ function bindEvents() {
     if (!delta || !node) return;
     event.preventDefault();
     selectNode(node.id);
+    separationAnimations.get(article)?.finish();
     const before = captureGeometry([node]);
     resizeNode(node, article, measureResize(node, article, resizeHandle.dataset.resizeNode), ...delta);
-    rememberGeometry(project(), before);
+    const displaced = resolveCanvasOverlaps([node.id]);
+    rememberGeometry(project(), [...before, ...displaced.filter(snapshot => snapshot.node !== node)]);
     persist();
   });
   window.addEventListener('pointermove', onPointerMove);
@@ -3626,7 +4480,7 @@ function bindEvents() {
   });
   dom.stage.addEventListener('click', event => {
     if (event.target.closest('.zoom-controls') || (event.shiftKey && event.target.closest('.node'))) return;
-    const picker = event.target.closest('[data-agent-choice], [data-codex-model], [data-codex-approval], #inspectAgent');
+    const picker = event.target.closest(agentPickerSelectors);
     if (picker) { showAgentPicker(picker); return; }
     const editPermissions = event.target.closest('[data-edit-permissions]');
     if (editPermissions) { openPermissionsEditor(editPermissions); return; }
@@ -3781,11 +4635,24 @@ document.fonts.ready.then(() => dom.nodes.querySelectorAll('[data-feed-toggle]')
 setInterval(() => {
   for (const timer of dom.nodes.querySelectorAll('[data-elapsed-since]')) timer.textContent = elapsedTime(Number(timer.dataset.elapsedSince));
 }, 1000);
-if (state.codexSetup === 'pending' && window.desktop?.codexConnectionStatus) openCodexSetup();
-else window.desktop?.codexAvailable?.().then(available => {
+const cliDiscovery = [...cliSetups].map(async ([provider, cli]) => {
+  const status = await window.desktop?.[cli.check]?.().catch(() => 'unavailable');
+  if (status) updateCliAvailability(provider, status);
+  return {provider, status};
+});
+if (state.codexSetup === 'pending' && window.desktop?.codexConnectionStatus) {
+  const codexDiscovery = window.desktop.codexConnectionStatus().catch(() => 'unavailable').then(status => ({provider:'Codex', status}));
+  openAgentWelcome(Promise.all([codexDiscovery, ...cliDiscovery]));
+} else window.desktop?.codexAvailable?.().then(available => {
   codexConnected = available && state.codexSetup !== 'later';
   renderAgentList();
 }).catch(() => {});
+for (const provider of serverSetups.keys()) {
+  window.desktop?.agentServerStatus?.(provider).then(status => updateServerAvailability(provider, status)).catch(() => {});
+  window.desktop?.agentServerConfig?.(provider).then(config => {
+    if (config?.url && !serverEndpoints.has(provider)) serverEndpoints.set(provider, config.url);
+  }).catch(() => {});
+}
 if (firstRun && project().nodes.length) requestAnimationFrame(fitView);
 if (firstRun) persist(true);
 

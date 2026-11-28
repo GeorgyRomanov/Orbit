@@ -8,6 +8,7 @@ work/
 workspace.json
 project-files-index.json
 codex-executable.txt
+opencode-executable.txt
 .codex/
 .env
 .env.*

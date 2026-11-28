@@ -3,8 +3,18 @@ const vectors = new Set([
   'headphones', 'image', 'mic', 'send', 'sparkle', 'text', 'text-port', 'workflow'
 ]);
 
+const providerMarks = new Map([
+  ['codex', 'codex.png'],
+  ['opencode', 'opencode.svg'],
+  ['copilot', 'copilot.png'],
+  ['cursor', 'cursor.png'],
+  ['hermes', 'hermes.png'],
+  ['openclaw', 'openclaw.png'],
+  ['antigravity', 'antigravity.svg'],
+  ['claude-code', 'claude-code.png']
+]);
+
 const orbitGlyphs = {
-  orbit: '<circle cx="12" cy="12" r="3"/><ellipse cx="12" cy="12" rx="10" ry="6" transform="rotate(-38 12 12)"/>',
   sidebar: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>',
   'chat-sidebar': '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
   dots: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
@@ -44,8 +54,9 @@ const orbitGlyphs = {
 };
 
 export function icon(name) {
-  if (name === 'codex') {
-    return '<img class="design-icon icon-image" data-glyph="codex" src="./assets/icons/codex.png" alt="" aria-hidden="true" draggable="false">';
+  const providerMark = providerMarks.get(name);
+  if (providerMark) {
+    return `<img class="design-icon provider-mark" data-glyph="${name}" src="./assets/icons/providers/${providerMark}" alt="" aria-hidden="true" draggable="false">`;
   }
   if (vectors.has(name)) {
     return `<span class="design-icon icon-mask" data-glyph="${name}" aria-hidden="true" style="--orbit-icon:url('./assets/icons/${name}.svg')"></span>`;

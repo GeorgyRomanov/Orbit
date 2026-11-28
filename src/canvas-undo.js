@@ -59,11 +59,12 @@ export function restoreIndexed(items, saved) {
   for (const { item, index } of saved) items.splice(index, 0, item);
 }
 
-export function rememberInsertion(graph, nodes) {
+export function rememberInsertion(graph, nodes, displaced = []) {
   const ids = new Set(nodes.map(node => node.id));
   const attached = edge => ids.has(edge.from) || ids.has(edge.to);
   rememberUndo(graph, () => {
     graph.nodes = graph.nodes.filter(node => !ids.has(node.id));
     graph.edges = graph.edges.filter(edge => !attached(edge));
+    displaced.forEach(snapshot => snapshot.restore());
   });
 }

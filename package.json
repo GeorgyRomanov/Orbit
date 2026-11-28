@@ -1,15 +1,15 @@
 {
   "name": "agent-workflow-frontend",
-  "productName": "Orbit Agent Workflow",
-  "version": "1.0.0",
+  "productName": "Apsis",
+  "version": "1.5.5",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
     "start": "electron .",
     "preview": "node server.mjs",
-    "pack:win": "electron-packager . Orbit --platform=win32 --arch=x64 --out=../Orbit-Desktop-v1.0.0 --overwrite --asar",
-    "check": "node --check src/app.js && node --check src/icons.js && node --check src/node-alignment.js && node --check src/artifacts.js && node --check src/result-list.js && node --check src/list-insertion.js && node --check src/dot-grid.js && node --check src/store.js && node --check src/api.js && node --check src/media-player.js && node --check src/panel-sizes.js && node --check src/subspaces.js && node --check src/edge-cursor.js && node --check src/canvas-undo.js && node --check src/agent-order.js && node --check electron/main.cjs && node --check electron/preload.cjs && node --check electron/codex.cjs && node --check electron/media.cjs && node --check electron/project-files.cjs && node --check electron/clipboard-files.cjs"
+    "pack:win": "electron-packager . Apsis --platform=win32 --arch=x64 --out=../Apsis-Desktop-v1.5.5 --overwrite --asar --icon=assets/icons/apsis.ico",
+    "check": "node --check src/app.js && node --check src/icons.js && node --check src/node-alignment.js && node --check src/node-separation.js && node --check src/artifacts.js && node --check src/agent-inputs.js && node --check src/result-list.js && node --check src/list-insertion.js && node --check src/dot-grid.js && node --check src/store.js && node --check src/api.js && node --check src/media-player.js && node --check src/panel-sizes.js && node --check src/subspaces.js && node --check src/edge-cursor.js && node --check src/canvas-undo.js && node --check src/agent-order.js && node --check electron/main.cjs && node --check electron/preload.cjs && node --check electron/codex.cjs && node --check electron/opencode.cjs && node --check electron/copilot.cjs && node --check electron/agent-servers.cjs && node --check electron/stream-agents.cjs && node --check electron/media.cjs && node --check electron/project-files.cjs && node --check electron/clipboard-files.cjs"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.0",

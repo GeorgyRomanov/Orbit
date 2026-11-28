@@ -301,7 +301,7 @@ class ProjectFiles {
           local.set(folder.id, await this.directory(`project-folder:${project.id}:${folder.id}`, parent, folder.name, 'Folder', base));
         }
       } catch (error) {
-        console.error('Orbit project folder could not be updated', error?.code || error?.name);
+        console.error('Apsis project folder could not be updated', error?.code || error?.name);
         failed = true;
       }
     }
