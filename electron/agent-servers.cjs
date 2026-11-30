@@ -3,6 +3,7 @@ const { readFile } = require('node:fs/promises');
 const { extname } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { CodexError: AgentError, runWithArtifacts, structuredReply } = require('./codex.cjs');
+const { runTimeoutMs } = require('../src/run-limits.js');
 
 const serverProviders = new Map([
   ['Hermes Agent', { key:'hermes', url:'http://127.0.0.1:8642', guide:'https://hermes-agent.nousresearch.com/docs/user-guide/features/api-server' }],
@@ -193,10 +194,16 @@ function hermesText(status, output) {
 
 async function runHermes(config, input, options, signal, report) {
   signal.throwIfAborted();
-  const start = await checked(await serverRequest(config, '/v1/runs', { body:{ ...options, input },
-    headers:{ 'Idempotency-Key':randomUUID() }, signal:AbortSignal.timeout(15000) }), 'Hermes Agent');
-  const run = await start.json();
-  if (typeof run.run_id !== 'string' || !/^[\w-]{1,128}$/.test(run.run_id)) throw new AgentError('Hermes returned no run ID.');
+  let run;
+  try {
+    const start = await checked(await serverRequest(config, '/v1/runs', { body:{ ...options, input },
+      headers:{ 'Idempotency-Key':randomUUID() }, signal:AbortSignal.timeout(15000) }), 'Hermes Agent');
+    run = await start.json();
+    if (typeof run.run_id !== 'string' || !/^[\w-]{1,128}$/.test(run.run_id)) throw new AgentError('Hermes returned no run ID.');
+  } catch (error) {
+    if (signal.aborted) throw new AgentError('Could not confirm Hermes stopped before it returned a run ID.', 'stop-unconfirmed');
+    throw error;
+  }
   const path = `/v1/runs/${run.run_id}`;
   try {
     const stream = await serverRequest(config, `${path}/events`, { signal });
@@ -221,14 +228,14 @@ async function runHermes(config, input, options, signal, report) {
       const response = await checked(await serverRequest(config, `${path}/stop`, { body:{}, signal:stopSignal }), 'Hermes Agent');
       await response.body?.cancel();
       await waitHermes(config, path, stopSignal);
-    } catch { throw new AgentError('Could not confirm Hermes stopped. Check its running jobs.'); }
+    } catch { throw new AgentError('Could not confirm Hermes stopped. Check its running jobs.', 'stop-unconfirmed'); }
     throw error;
   }
 }
 
 async function runServerAgent(root, request, { signal, report, config }) {
   const provider = request.provider;
-  const timeout = AbortSignal.timeout(600000);
+  const timeout = AbortSignal.timeout(runTimeoutMs(request.timeoutMs));
   const active = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const context = request.serverSettings?.session === 'project' && request.mode === 'chat' ? { ...request, history:[] } : request;
   return runWithArtifacts(root, context, { signal, report, serverEndpoint:config.url }, async ({ prompt, images }) => {
@@ -240,6 +247,9 @@ async function runServerAgent(root, request, { signal, report, config }) {
       text = await execute(config, input, requestOptions(provider, request), active, report);
     } catch (error) {
       if (error instanceof AgentError) throw error;
+      if (signal?.aborted && provider === 'OpenClaw') {
+        throw new AgentError('Disconnected from OpenClaw. The server may still be running the task.', 'stop-unconfirmed');
+      }
       if (signal?.aborted) throw new AgentError('Task stopped.', 'cancelled');
       if (timeout.aborted) throw new AgentError(`${provider} timed out.`);
       throw new AgentError(`Apsis could not reach ${provider}. Check the connection in Agents.`, 'unavailable');

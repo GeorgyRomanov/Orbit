@@ -1,22 +1,43 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const agentProgress = new Map();
+let updateListener;
+
+ipcRenderer.on('codex:progress', (_event, { requestId, update }) => agentProgress.get(requestId)?.(update));
+ipcRenderer.on('updates:status', (_event, status) => updateListener?.(status));
+
 function runAgent(request, onProgress) {
   if (typeof onProgress !== 'function') return ipcRenderer.invoke('codex:run', request);
-  const listener = (_event, { requestId, update }) => {
-    if (requestId === request.requestId) onProgress(update);
-  };
-  ipcRenderer.on('codex:progress', listener);
-  return ipcRenderer.invoke('codex:run', request).finally(() => ipcRenderer.removeListener('codex:progress', listener));
+  const { requestId } = request;
+  agentProgress.set(requestId, onProgress);
+  return ipcRenderer.invoke('codex:run', request).finally(() => {
+    if (agentProgress.get(requestId) === onProgress) agentProgress.delete(requestId);
+  });
+}
+
+async function cancelAgent(requestId) {
+  const accepted = await ipcRenderer.invoke('codex:cancel', requestId);
+  if (accepted) agentProgress.delete(requestId);
+  return accepted;
 }
 
 contextBridge.exposeInMainWorld('desktop', {
+  updateStatus: () => ipcRenderer.invoke('updates:status'),
+  checkUpdates: () => ipcRenderer.invoke('updates:check'),
+  applyUpdate: () => ipcRenderer.invoke('updates:apply'),
+  scheduleUpdate: () => ipcRenderer.invoke('updates:schedule'),
+  onUpdateStatus: listener => { updateListener = listener; },
   loadState: () => ipcRenderer.invoke('workspace:load'),
   saveState: (data) => ipcRenderer.invoke('workspace:save', data),
+  storeWorkspacePreview: (data) => ipcRenderer.invoke('workspace:store-preview', data),
   defaultProjectLocation: () => ipcRenderer.invoke('workspace:default-project-location'),
   openGraphFolder: id => ipcRenderer.invoke('workspace:open-graph-folder', id),
   revealNodeFile: (graphId, nodeId, slot) => ipcRenderer.invoke('workspace:reveal-node-file', graphId, nodeId, slot),
   trashFolders: keys => ipcRenderer.invoke('workspace:trash-folders', keys),
   pickFolder: () => ipcRenderer.invoke('workspace:pick-folder'),
   pickProjectLocation: () => ipcRenderer.invoke('workspace:pick-project-location'),
+  shareProject: (snapshot, mode) => ipcRenderer.invoke('workspace:share-project', snapshot, mode),
+  previewProjectShare: snapshot => ipcRenderer.invoke('workspace:preview-share', snapshot),
+  importProject: path => ipcRenderer.invoke('workspace:import-project', path),
   codexAvailable: () => ipcRenderer.invoke('codex:available'),
   codexConnectionStatus: () => ipcRenderer.invoke('codex:connection-status'),
   locateCodex: () => ipcRenderer.invoke('codex:locate'),
@@ -51,7 +72,7 @@ contextBridge.exposeInMainWorld('desktop', {
   codexModels: () => ipcRenderer.invoke('codex:models'),
   runAgent,
   runCodex: runAgent,
-  cancelCodex: requestId => ipcRenderer.invoke('codex:cancel', requestId),
+  cancelCodex: cancelAgent,
   pathForFile: file => webUtils.getPathForFile(file),
   inspectPath: path => ipcRenderer.invoke('workspace:inspect-path', path),
   clipboardFiles: () => ipcRenderer.invoke('workspace:clipboard-files'),

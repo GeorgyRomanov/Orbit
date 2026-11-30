@@ -1,4 +1,6 @@
 import { graphTree } from './subspaces.js';
+import { edgeOutputSelection } from './artifacts.js';
+import { isWorkspace } from './workspace-format.js';
 
 export const STORAGE_KEY = 'agent-workflow.frontend.v1';
 export const uid = (prefix) => `${prefix}-${crypto.randomUUID()}`;
@@ -57,10 +59,10 @@ export function loadState() {
   return initialState();
 }
 
-export function hydrateState(raw) {
+export function hydrateState(raw, fallback = initialState) {
   try {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (parsed?.version === 1 && Array.isArray(parsed.projects) && parsed.projects.length && Array.isArray(parsed.agents)) {
+    if (isWorkspace(parsed)) {
       parsed.projectFolders = Array.isArray(parsed.projectFolders)
         ? parsed.projectFolders.filter(folder => typeof folder?.id === 'string' && typeof folder.name === 'string')
         : [];
@@ -96,7 +98,7 @@ export function hydrateState(raw) {
             node.results = node.images;
             node.resultGridWidth = node.imageGridWidth;
             for (const edge of graph.edges) {
-              if (edge.from === node.id && edge.fromItem == null) edge.fromItem = previousItem;
+              if (edge.from === node.id && edgeOutputSelection(edge) === null) edge.fromItem = previousItem;
             }
             delete node.images;
             delete node.activeImage;
@@ -120,7 +122,7 @@ export function hydrateState(raw) {
           if (!agents.has(edge.to) || !['prompt', 'reference', 'data'].includes(edge.toPort)) return true;
           edge.toPort = 'data';
           const sources = connected.get(edge.to) || new Set();
-          const source = JSON.stringify([edge.from, edge.fromItem ?? null]);
+          const source = JSON.stringify([edge.from, edgeOutputSelection(edge)]);
           if (sources.has(source)) return false;
           sources.add(source);
           connected.set(edge.to, sources);
@@ -152,7 +154,7 @@ export function hydrateState(raw) {
       return parsed;
     }
   } catch { /* Ignore invalid data. */ }
-  return initialState();
+  return fallback();
 }
 
 export function saveState(state) {
@@ -172,6 +174,7 @@ export function newNode(type, x, y, agentId = null) {
   if (type === 'reference') return { ...base, title: '', image: '', imageName: '' };
   if (type === 'agent') return { ...base, title: '', agentId, instruction: '' };
   if (type === 'list') return { ...base, title: '', results: [] };
+  if (type === 'group') return { ...base, title: '' };
   if (['file', 'project', 'audio', 'video'].includes(type)) return { ...base, title: '', artifact: null };
   if (type === 'subspace') {
     return { ...base, title: '', space: { id: base.id, name: 'Subspace', fitOnOpen: true, view: { x: 0, y: 0, zoom: 1 },

@@ -37,12 +37,12 @@ let adapter = {
     if (artifact?.kind !== 'text') throw new Error(`${provider} returned no text reply for the chat.`);
     return { text:artifact.text, agentName:provider };
   },
-  async runNode({ requestId, projectId, graphId, nodeId, agentId, provider, folder, instruction, inputs, codexSettings, openCodeSettings, copilotSettings, serverSettings, streamSettings, imageInputMode, singleResult }, report) {
-    const artifact = await invokeAgent({ requestId, projectId, graphId, nodeId, agentId, provider, folder, instruction, codexSettings, openCodeSettings, copilotSettings, serverSettings, streamSettings, imageInputMode, singleResult,
+  async runNode({ requestId, projectId, graphId, nodeId, agentId, provider, folder, instruction, inputs, codexSettings, openCodeSettings, copilotSettings, serverSettings, streamSettings, imageInputMode, singleResult, timeoutMs }, report) {
+    const artifact = await invokeAgent({ requestId, projectId, graphId, nodeId, agentId, provider, folder, instruction, codexSettings, openCodeSettings, copilotSettings, serverSettings, streamSettings, imageInputMode, singleResult, timeoutMs,
       inputs: inputs.map(({ artifact, label }) => ({ artifact, label })) }, report);
     return { artifact };
   },
-  async cancel(requestId) { return Boolean(await window.desktop?.cancelCodex?.(requestId)); },
+  async cancel(requestId) { return await window.desktop?.cancelCodex?.(requestId) || false; },
   async startVoiceSession() { throw new BackendNotConnectedError(); }
 };
 

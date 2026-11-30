@@ -37,10 +37,26 @@ async function writeAtomic(path, content) {
 
 function digest(content) { return createHash('sha256').update(content).digest('hex'); }
 
+function orderedProjectFolders(folders) {
+  const children = new Map();
+  const ids = new Set();
+  for (const folder of Array.isArray(folders) ? folders : []) {
+    if (typeof folder?.id !== 'string' || !folder.id || ids.has(folder.id)) continue;
+    ids.add(folder.id);
+    const parent = folder.parentId || null;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(folder);
+  }
+  const ordered = [...(children.get(null) || [])];
+  for (const folder of ordered) ordered.push(...(children.get(folder.id) || []));
+  return ordered;
+}
+
 class ProjectFiles {
-  constructor(root, indexPath) {
+  constructor(root, indexPath, previewPath = () => null) {
     this.root = resolve(root);
     this.indexPath = indexPath;
+    this.previewPath = previewPath;
     this.directories = new Map();
     this.assets = new Map();
     this.exports = new Map();
@@ -215,6 +231,8 @@ class ProjectFiles {
               try { path = await this.pathAsset(directory, key(slot), artifact); }
               catch { /* The preview is also available for legacy images and missing originals. */ }
             }
+            const cachedPreview = this.previewPath(artifact.image);
+            if (!path && cachedPreview) path = await this.pathAsset(directory, key(slot), { ...artifact, path:cachedPreview });
             if (!path) {
               const match = /^data:image\/(png|jpeg|webp|gif|bmp);base64,([a-z0-9+/=]+)$/i.exec(artifact.image || '');
               if (!match) throw new Error('Invalid image data.');
@@ -264,6 +282,9 @@ class ProjectFiles {
       const child = node.type === 'subspace' && node.space
         ? await this.archiveGraph(node.space, subspacesAt || directory, updates, issues, { base }) : null;
       exportedNodes.push({ id:node.id, type:node.type, title:node.title, x:node.x, y:node.y, width:node.width, height:node.height,
+        ...(node.groupId ? { groupId:node.groupId } : {}),
+        ...(node.explicitOutput ? { explicitOutput:true } : {}),
+        ...(node.outputMemberKind ? { outputMemberKind:node.outputMemberKind } : {}),
         ...(['comment', 'note'].includes(node.type) ? { body:node.body || '' } : {}),
         ...(node.type === 'comment' && Number.isFinite(node.pointerAngle) ? { pointerAngle:node.pointerAngle } : {}),
         ...(assets.length ? { assets } : {}), ...(child ? { subspace:relative(directory, child) } : {}) });
@@ -295,7 +316,7 @@ class ProjectFiles {
         const root = await this.directory(`project-root:${project.id}`, base, project.name, 'Project', base);
         await this.archiveGraph(project, root, updates, issues, { base, name:project.mainName, subspacesAt:root });
         const local = new Map([[null, root]]);
-        for (const folder of project.localFolders || []) {
+        for (const folder of orderedProjectFolders(project.localFolders)) {
           const parent = local.get(folder.parentId || null);
           if (!parent) continue;
           local.set(folder.id, await this.directory(`project-folder:${project.id}:${folder.id}`, parent, folder.name, 'Folder', base));
@@ -310,4 +331,4 @@ class ProjectFiles {
   }
 }
 
-module.exports = { ProjectFiles };
+module.exports = { ProjectFiles, contained, localPath, orderedProjectFolders, safeName };

@@ -3,6 +3,7 @@ const { stat } = require('node:fs/promises');
 const { basename, delimiter, isAbsolute, join } = require('node:path');
 const { promisify } = require('node:util');
 const { CodexError: AgentError, runCli, runWithArtifacts, structuredReply } = require('./codex.cjs');
+const { runTimeoutMs } = require('../src/run-limits.js');
 
 const executeFile = promisify(execFile);
 const executableNames = new Set(['opencode.exe', 'opencode-cli.exe']);
@@ -103,7 +104,7 @@ async function runOpenCode(root, request, { signal, report, executablePath } = {
     const reportComment = () => {
       if (pending && !structuredReply(pending)) report?.({ kind:'message', text:pending });
     };
-    const run = await runCli(executable, args, { cwd:workspace, prompt, timeout:600000, signal, agentName:'OpenCode', onEvent(event) {
+    const run = await runCli(executable, args, { cwd:workspace, prompt, timeout:runTimeoutMs(request.timeoutMs), signal, supervised:true, agentName:'OpenCode', onEvent(event) {
       if (event.type === 'step_start') report?.({ kind:'status', text:'Processing the request…' });
       if (event.type === 'tool_use') {
         reportComment();

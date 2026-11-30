@@ -1,8 +1,9 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, safeStorage, shell, Tray } = require('electron');
-const { basename, extname, isAbsolute, join, resolve } = require('node:path');
+const { basename, dirname, extname, isAbsolute, join, resolve } = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
 const { existsSync, readFileSync } = require('node:fs');
-const { copyFile, readFile, writeFile, rename, mkdir, stat } = require('node:fs/promises');
+const { copyFile, readFile, writeFile, rename, mkdir, stat, unlink } = require('node:fs/promises');
 const { CodexError, codexAvailable, codexConnectionStatus, codexModels, runCodex, signInCodex, stopCodex } = require('./codex.cjs');
 const { isOpenCodePath, openCodeCatalog, openCodeConnectionStatus, runOpenCode } = require('./opencode.cjs');
 const { isCopilotPath, copilotCatalog, copilotConnectionStatus, runCopilot, signInCopilot } = require('./copilot.cjs');
@@ -10,15 +11,19 @@ const { checkServer, runServerAgent, serverCatalog, serverProviders, serverUrl }
 const { antigravityAccountStatus, isStreamAgentPath, openAntigravitySignIn, runStreamAgent,
   streamAgentCatalog, streamAgents, streamAgentStatus } = require('./stream-agents.cjs');
 const { mediaType, mediaExtensions, registerMedia, mediaSource, serveMedia } = require('./media.cjs');
-const { ProjectFiles } = require('./project-files.cjs');
+const { ProjectFiles, safeName } = require('./project-files.cjs');
+const { previewProjectShare, readProjectShare, writeProjectShare } = require('./project-share.cjs');
 const { readClipboardFilePaths } = require('./clipboard-files.cjs');
+const { previewPath, restorePreviews, storePreview } = require('./workspace-previews.cjs');
+const { findUpdate, downloadUpdate, verifyInstaller } = require('./updates.cjs');
 app.commandLine.appendSwitch('lang', 'en-US');
 const profile = app.getPath('userData');
 const oldProfile = !app.commandLine.hasSwitch('user-data-dir') && !existsSync(join(profile, 'workspace.json'))
-  ? ['Orbit Agent Workflow', 'agent-workflow-frontend'].map(name => join(app.getPath('appData'), name))
+  ? ['Apsis', 'Orbit Agent Workflow', 'agent-workflow-frontend'].map(name => join(app.getPath('appData'), name))
     .find(path => existsSync(join(path, 'workspace.json')))
   : undefined;
 if (oldProfile) app.setPath('userData', oldProfile);
+const primaryInstance = app.requestSingleInstanceLock();
 if (process.platform === 'win32') app.setAppUserModelId('Apsis');
 protocol.registerSchemesAsPrivileged([{
   scheme: 'orbit-media', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
@@ -28,6 +33,15 @@ let win;
 let tray;
 let saveQueue = Promise.resolve();
 const codexRequests = new Map();
+const installFolder = dirname(app.getPath('exe'));
+const updatesEnabled = process.platform === 'win32' && process.arch === 'x64' && app.isPackaged &&
+  existsSync(join(installFolder, '.appsis-installed-files'));
+const updateDirectory = () => join(app.getPath('userData'), 'updates');
+const scheduledUpdate = () => join(updateDirectory(), 'scheduled');
+let updateState = { enabled: updatesEnabled, current: app.getVersion(), phase: 'idle' };
+let checkingForUpdate;
+let stagedUpdate;
+let updateLaunching = false;
 let codexLogin;
 let copilotLogin;
 const codexExecutableFile = () => join(app.getPath('userData'), 'codex-executable.txt');
@@ -43,10 +57,14 @@ const nativeAgents = new Map([
 ]);
 const appFrame = event => event.sender === win?.webContents && event.senderFrame === win.webContents.mainFrame;
 const statePath = () => join(app.getPath('userData'), 'workspace.json');
-const projectRoot = () => join(app.getPath('documents'), oldProfile ? 'Orbit Projects' : 'Apsis Projects');
+const previewRoot = () => join(app.getPath('userData'), 'workspace-previews');
+const workspaceFormat = import('../src/workspace-format.js');
+let verifiedWorkspace;
+let workspaceWritable = false;
+const projectRoot = () => join(app.getPath('documents'), oldProfile && basename(oldProfile) !== 'Apsis' ? 'Orbit Projects' : 'Apsis Projects');
 let projectFiles;
 const files = () => projectFiles ||= new ProjectFiles(projectRoot(),
-  join(app.getPath('userData'), 'project-files-index.json'));
+  join(app.getPath('userData'), 'project-files-index.json'), ref => previewPath(previewRoot(), ref));
 
 const serverConfigPath = provider => join(app.getPath('userData'), `${serverProviders.get(provider).key}-server.json`);
 async function readServerConfig(provider) {
@@ -90,8 +108,29 @@ function registerWorkspaceMedia(projects) {
   }
 }
 
+async function readWorkspace(path) {
+  try { return await readFile(path, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function writeWorkspace(path, raw) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, raw, 'utf8');
+    await rename(temporary, path);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+}
+
 function saveWorkspace(state) {
   const save = saveQueue.then(async () => {
+    const path = statePath();
+    const previous = await readWorkspace(path);
+    const { isWorkspace, MAX_WORKSPACE_LENGTH } = await workspaceFormat;
+    if (previous !== null && previous !== verifiedWorkspace && !isWorkspace(JSON.parse(previous))) {
+      throw new Error('The saved workspace could not be read.');
+    }
     let archive = { updates: [], missing: 0 };
     try { archive = await files().sync(state); }
     catch (error) {
@@ -101,14 +140,102 @@ function saveWorkspace(state) {
     registerWorkspaceMedia(state.projects);
     await mkdir(app.getPath('userData'), { recursive: true });
     const raw = JSON.stringify(state);
-    const temporary = statePath() + '.tmp';
-    await writeFile(temporary, raw, 'utf8');
-    await rename(temporary, statePath());
+    if (raw.length > MAX_WORKSPACE_LENGTH) throw new Error('Invalid workspace size');
+    if (previous !== raw) {
+      if (previous !== null) await writeWorkspace(path + '.bak', previous);
+      await writeWorkspace(path, raw);
+    }
+    verifiedWorkspace = raw;
     return { ...archive, raw };
   });
   saveQueue = save.catch(() => {});
   return save;
 }
+
+function reportUpdate(changes) {
+  updateState = { ...updateState, ...changes };
+  if (win && !win.isDestroyed()) win.webContents.send('updates:status', updateState);
+  return updateState;
+}
+
+function checkUpdates() {
+  if (!updatesEnabled || updateLaunching) return Promise.resolve(updateState);
+  checkingForUpdate ??= (async () => {
+    reportUpdate({ phase: 'checking' });
+    try {
+      const release = await findUpdate(app.getVersion());
+      if (!release) {
+        stagedUpdate = null;
+        return reportUpdate({ phase: 'current', version: '', scheduled: false });
+      }
+      reportUpdate({ phase: 'downloading', version: release.version });
+      const path = await downloadUpdate(updateDirectory(), release);
+      stagedUpdate = { release, path };
+      const scheduled = (await readFile(scheduledUpdate(), 'utf8').catch(() => '')) === release.version;
+      return reportUpdate({ phase: 'ready', version: release.version, scheduled });
+    } catch (error) {
+      if (stagedUpdate) return reportUpdate({ phase: 'ready' });
+      console.error('appsis update check failed', error?.code || error?.name);
+      return reportUpdate({ phase: 'error' });
+    }
+  })().finally(() => { checkingForUpdate = null; });
+  return checkingForUpdate;
+}
+
+async function launchUpdate(update) {
+  if (!await verifyInstaller(update.path, update.release)) throw new Error('The saved update failed verification.');
+  const profileOverride = app.commandLine.getSwitchValue('user-data-dir');
+  const args = ['--apply-update', installFolder, String(process.pid)];
+  if (profileOverride) args.push(resolve(profileOverride));
+  const child = spawn(update.path, args, {
+    detached: true, stdio: 'ignore', cwd: updateDirectory()
+  });
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', reject);
+  });
+  child.once('exit', () => { if (win) updateLaunching = false; });
+  child.unref();
+  await unlink(scheduledUpdate()).catch(() => {});
+}
+
+async function applyUpdate() {
+  if (!stagedUpdate || updateState.phase !== 'ready' || updateLaunching) return 'unavailable';
+  if (codexRequests.size) return 'busy';
+  updateLaunching = true;
+  const window = win;
+  let launched = false;
+  try {
+    if (window) {
+      const status = await window.webContents.executeJavaScript('window.WorkflowApp?.prepareForUpdate() ?? "unsaved"');
+      if (status !== 'ready') return status;
+      await saveQueue;
+      if (codexRequests.size) return 'busy';
+    }
+    await launchUpdate(stagedUpdate);
+    launched = true;
+    setImmediate(() => app.quit());
+    return 'ok';
+  } catch (error) {
+    console.error('appsis could not start the update', error?.code || error?.name);
+    return 'error';
+  } finally {
+    if (!launched) updateLaunching = false;
+  }
+}
+
+ipcMain.handle('updates:status', event => appFrame(event) ? updateState : null);
+ipcMain.handle('updates:check', event => appFrame(event) ? checkUpdates() : null);
+ipcMain.handle('updates:apply', async event => {
+  if (!appFrame(event)) return 'unavailable';
+  return applyUpdate();
+});
+ipcMain.handle('updates:schedule', async event => {
+  if (!appFrame(event) || !stagedUpdate || updateState.phase !== 'ready' || updateLaunching) return false;
+  await writeWorkspace(scheduledUpdate(), stagedUpdate.release.version);
+  reportUpdate({ scheduled: true });
+  return true;
+});
 
 ipcMain.handle('codex:available', async event => appFrame(event) && codexAvailable(app.getPath('temp'), await preferredCodex()));
 ipcMain.handle('codex:connection-status', async event => appFrame(event)
@@ -240,12 +367,16 @@ ipcMain.handle('codex:models', event => event.sender === win?.webContents && eve
   ? codexModels() : []);
 ipcMain.handle('codex:run', async (event, request) => {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) return { ok: false, message: 'The request came from a different window.' };
+  if (updateLaunching) return { ok: false, message: 'appsis is restarting to install an update.' };
   const agent = nativeAgents.get(request?.provider);
   if (!agent) return { ok:false, code:'unavailable', message:'This agent is not connected yet.' };
   const requestId = typeof request?.requestId === 'string' ? request.requestId : '';
   if (requestId && codexRequests.has(requestId)) return { ok: false, message: 'This task is already running.' };
   const controller = new AbortController();
-  if (requestId) codexRequests.set(requestId, controller);
+  let completeStop;
+  let terminal = false;
+  const settled = new Promise(resolve => { completeStop = resolve; });
+  if (requestId) codexRequests.set(requestId, { controller, provider:request.provider, settled });
   try {
     const folder = await agentFolder(request);
     const artifact = await agent.run(join(app.getPath('userData'), agent.storage), { ...request, folder }, {
@@ -264,39 +395,73 @@ ipcMain.handle('codex:run', async (event, request) => {
       } : undefined
     });
     registerArtifactMedia(artifact.artifact);
+    terminal = true;
     return { ok: true, ...artifact };
   } catch (error) {
-    if (error instanceof CodexError) return { ok: false, code: error.code, message: error.message };
+    if (error instanceof CodexError) {
+      terminal = error.code === 'cancelled';
+      return { ok: false, code: error.code, message: error.message };
+    }
     console.error('Apsis agent runtime error', error?.code || error?.name);
     return { ok: false, message: 'Could not start the agent or read its result.' };
   } finally {
+    completeStop(terminal);
     if (requestId) codexRequests.delete(requestId);
   }
 });
-ipcMain.handle('codex:cancel', (event, requestId) => {
+ipcMain.handle('codex:cancel', async (event, requestId) => {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) return false;
-  const controller = codexRequests.get(requestId);
-  if (!controller) return false;
-  controller.abort();
+  const request = codexRequests.get(requestId);
+  if (!request) return false;
+  request.controller.abort();
+  if (request.provider === 'OpenClaw') return 'disconnected';
+  if (request.provider === 'Hermes Agent') return (await request.settled) ? true : 'unconfirmed';
   return true;
 });
 
 ipcMain.handle('workspace:default-project-location', event => appFrame(event) ? projectRoot() : null);
-ipcMain.handle('workspace:load', async () => {
+async function openWorkspace(path) {
+  const raw = await readWorkspace(path);
+  if (raw === null) return null;
+  const state = JSON.parse(raw);
+  if (!(await workspaceFormat).isWorkspace(state)) throw new Error('Invalid workspace format');
+  registerWorkspaceMedia(state.projects);
+  const restored = await restorePreviews(state, previewRoot());
+  return { raw, data:restored ? JSON.stringify(state) : raw };
+}
+
+ipcMain.handle('workspace:load', async event => {
+  if (!appFrame(event)) throw new Error('The request came from a different window.');
+  await saveQueue;
+  workspaceWritable = false;
   try {
-    const raw = await readFile(statePath(), 'utf8');
-    let state;
-    try { state = JSON.parse(raw); }
-    catch { return raw; }
-    if (state?.version === 1 && Array.isArray(state.projects)) return (await saveWorkspace(state)).raw;
-    return raw;
+    const current = await openWorkspace(statePath());
+    if (current) {
+      verifiedWorkspace = current.raw;
+      workspaceWritable = true;
+      return current.data;
+    }
+    const backup = await openWorkspace(statePath() + '.bak');
+    if (backup) return { backup:backup.data };
+    workspaceWritable = true;
+    return null;
+  } catch (error) {
+    const backup = await openWorkspace(statePath() + '.bak').catch(() => null);
+    if (backup) return { backup:backup.data };
+    throw error;
   }
-  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+});
+ipcMain.handle('workspace:store-preview', (event, data) => {
+  if (!appFrame(event)) throw new Error('The request came from a different window.');
+  return storePreview(previewRoot(), data);
 });
 ipcMain.handle('workspace:save', async (event, data) => {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) return null;
-  if (typeof data !== 'string' || data.length > 50_000_000) throw new Error('Invalid workspace size');
+  if (!workspaceWritable) throw new Error('Workspace is read-only');
+  const { isWorkspace, MAX_WORKSPACE_LENGTH } = await workspaceFormat;
+  if (typeof data !== 'string' || data.length > MAX_WORKSPACE_LENGTH) throw new Error('Invalid workspace size');
   const state = JSON.parse(data);
+  if (!isWorkspace(state)) throw new Error('Invalid workspace format');
   const { updates, missing, failed } = await saveWorkspace(state);
   return { updates, missing, failed };
 });
@@ -319,7 +484,7 @@ ipcMain.handle('workspace:reveal-node-file', async (event, graphId, nodeId, slot
   return true;
 });
 ipcMain.handle('workspace:trash-folders', async (event, keys) => {
-  if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame || !Array.isArray(keys) ||
+  if (!workspaceWritable || !appFrame(event) || !Array.isArray(keys) ||
     !keys.every(key => typeof key === 'string' && /^(graph|project-root|project-folder|folder):[^/\\]+$/.test(key))) {
     throw new Error('Invalid Apsis folders.');
   }
@@ -327,7 +492,8 @@ ipcMain.handle('workspace:trash-folders', async (event, keys) => {
   saveQueue = deletion.catch(() => {});
   return deletion;
 });
-ipcMain.handle('workspace:pick-folder', async () => {
+ipcMain.handle('workspace:pick-folder', async event => {
+  if (!appFrame(event)) return null;
   const result = await dialog.showOpenDialog(win, { title: 'Project working folder', properties: ['openDirectory', 'createDirectory'] });
   return result.canceled ? null : result.filePaths[0];
 });
@@ -338,8 +504,53 @@ ipcMain.handle('workspace:pick-project-location', async event => {
   return result.canceled ? null : result.filePaths[0];
 });
 
+ipcMain.handle('workspace:preview-share', async (event, snapshot) => {
+  if (!appFrame(event) || typeof snapshot !== 'string' || snapshot.length > 50_000_000) return null;
+  try {
+    const { project, agents } = JSON.parse(snapshot);
+    await restorePreviews(project, previewRoot());
+    return await previewProjectShare(project, agents);
+  } catch (error) { return { error:error.message || 'Could not prepare the archive.' }; }
+});
+
+ipcMain.handle('workspace:share-project', async (event, snapshot, mode) => {
+  if (!appFrame(event) || typeof snapshot !== 'string' || snapshot.length > 50_000_000 || !['full','workspace'].includes(mode)) return null;
+  try {
+    const { project, agents } = JSON.parse(snapshot);
+    await restorePreviews(project, previewRoot());
+    const full = mode === 'full';
+    const extension = full ? 'zip' : 'appsis';
+    const result = await dialog.showSaveDialog(win, {
+      title:full ? 'Save project archive' : 'Save workspace config',
+      defaultPath:`${safeName(project?.name, 'Project')}.${extension}`,
+      filters:[{ name:full ? 'ZIP project archive' : 'appsis project config', extensions:[extension] }]
+    });
+    if (result.canceled || !result.filePath) return null;
+    const destination = extname(result.filePath).toLowerCase() === `.${extension}` ? result.filePath : `${result.filePath}.${extension}`;
+    await writeProjectShare(destination, project, agents, mode);
+    return { name:basename(destination) };
+  } catch (error) {
+    return { error:error.message || 'Could not save this project.' };
+  }
+});
+
+ipcMain.handle('workspace:import-project', async (event, configPath) => {
+  if (!appFrame(event)) return null;
+  try {
+    if (!configPath) {
+      const result = await dialog.showOpenDialog(win, { title:'Import appsis project', properties:['openFile'],
+        filters:[{ name:'appsis project config', extensions:['appsis'] }] });
+      if (result.canceled || !result.filePaths[0]) return null;
+      [configPath] = result.filePaths;
+    }
+    const imported = await readProjectShare(configPath);
+    registerWorkspaceMedia([imported.project]);
+    return imported;
+  } catch (error) { return { error:error.message || 'Could not import this project.' }; }
+});
+
 async function inspectLocalPath(event, filePath) {
-  if (event.sender !== win?.webContents || typeof filePath !== 'string'
+  if (!appFrame(event) || typeof filePath !== 'string'
     || !isAbsolute(filePath) || /^[\\/]{2}/.test(filePath) || filePath.includes('\0')) {
     throw new Error('Enter an absolute path to a local file or folder.');
   }
@@ -424,12 +635,12 @@ ipcMain.handle('workspace:artifact-action', async (event, action, filePath) => {
 });
 
 function appIcon() {
-  return nativeImage.createFromBuffer(readFileSync(join(__dirname, '..', 'assets', 'icons', 'apsis.png')));
+  return nativeImage.createFromBuffer(readFileSync(join(__dirname, '..', 'assets', 'icons', 'appsis.png')));
 }
 
 function createWindow() {
   win = new BrowserWindow({
-    title: 'Apsis', icon: appIcon(), width: 1500, height: 940, minWidth: 940, minHeight: 600,
+    title: 'appsis', icon: appIcon(), width: 1500, height: 940, minWidth: 940, minHeight: 600,
     backgroundColor: '#000000', autoHideMenuBar: true,
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#000000', symbolColor: '#cccccc', height: 30 },
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
@@ -437,6 +648,28 @@ function createWindow() {
   win.loadFile(join(__dirname, '..', 'index.html'));
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
+  const window = win;
+  let closePending = false;
+  let closeAllowed = false;
+  window.on('close', event => {
+    if (closeAllowed || window.webContents.isDestroyed() || window.webContents.isCrashed()) return;
+    event.preventDefault();
+    if (closePending) return;
+    closePending = true;
+    void window.webContents.executeJavaScript('window.WorkflowApp?.flushState() ?? true').catch(() => false).then(async saved => {
+      await saveQueue;
+      if (window.isDestroyed()) return;
+      if (!saved) {
+        const answer = await dialog.showMessageBox(window, {
+          type:'warning', title:'Changes could not be saved', message:'Some changes are still unsaved.',
+          buttons:['Keep open','Close without saving'], defaultId:0, cancelId:0
+        });
+        if (answer.response !== 1) return;
+      }
+      closeAllowed = true;
+      window.close();
+    }).catch(error => console.error('Apsis could not flush the workspace', error?.name)).finally(() => { closePending = false; });
+  });
   win.on('closed', () => { win = null; });
 }
 
@@ -446,21 +679,33 @@ function showWindow() {
   win.show();
   win.focus();
 }
-app.whenReady().then(() => {
+if (!primaryInstance) app.quit();
+else app.on('second-instance', () => { if (app.isReady()) showWindow(); });
+if (primaryInstance) app.whenReady().then(async () => {
   protocol.handle('orbit-media', serveMedia);
+  const pending = updatesEnabled && await readFile(scheduledUpdate(), 'utf8').catch(() => '');
+  if (pending && pending !== app.getVersion()) {
+    await checkUpdates();
+    if (stagedUpdate?.release.version === pending && await applyUpdate() === 'ok') return;
+    updateLaunching = false;
+  }
   createWindow();
+  if (updatesEnabled) {
+    setTimeout(() => { void checkUpdates(); }, 12000).unref();
+    setInterval(() => { void checkUpdates(); }, 6 * 60 * 60 * 1000).unref();
+  }
   if (process.platform === 'win32') {
     tray = new Tray(appIcon().resize({ width:32, height:32 }));
-    tray.setToolTip('Apsis');
+    tray.setToolTip('appsis');
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label:'Open Apsis', click:showWindow },
-      { role:'quit', label:'Quit Apsis' }
+      { label:'Open appsis', click:showWindow },
+      { role:'quit', label:'Quit appsis' }
     ]));
     tray.on('click', showWindow);
   }
   app.on('activate', showWindow);
 });
-app.on('before-quit', () => {
+app.on('will-quit', () => {
   stopCodex();
   tray?.destroy();
 });

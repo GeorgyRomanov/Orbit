@@ -52,6 +52,10 @@ export function createListInsertion(grid, source, getZoom, redraw) {
   const animations = new Map();
   let current = null;
   let frameId = 0;
+  const rowsInGrid = () => [...grid.querySelectorAll(':scope > .result-row')];
+  const listIndex = () => current === null ? null : current < entries.length
+    ? Number(entries[current].dataset.resultItem)
+    : Number(entries.at(-1).dataset.resultItem) + 1;
 
   function followWires() {
     redraw();
@@ -86,7 +90,7 @@ export function createListInsertion(grid, source, getZoom, redraw) {
     if (index !== null) order.splice(index, 0, slot);
     else slot.remove();
     const rowCount = Math.ceil(order.length / itemsPerRow);
-    const rows = [...grid.children];
+    const rows = rowsInGrid();
     while (rows.length < rowCount) {
       const row = document.createElement('div');
       row.className = 'result-row';
@@ -111,9 +115,9 @@ export function createListInsertion(grid, source, getZoom, redraw) {
   }
 
   return {
-    get index() { return current; },
+    get index() { return listIndex(); },
     update(x, y) {
-      const row = rowAt([...grid.children], y);
+      const row = rowAt(rowsInGrid(), y);
       const rowEntries = [...row.children];
       if (slot.parentElement === row) {
         const gap = slot.getBoundingClientRect();
@@ -125,17 +129,18 @@ export function createListInsertion(grid, source, getZoom, redraw) {
       });
       const last = rowEntries.at(-1);
       const index = underPointer === slot || (!underPointer && last === slot) ? current
-        : underPointer ? Number(underPointer.dataset.resultItem) : Number(last.dataset.resultItem) + 1;
+        : underPointer ? entries.indexOf(underPointer) : entries.indexOf(last) + 1;
       if (index === current) return;
       current = index;
       place(index);
     },
     settle(render) {
+      const index = listIndex();
       const from = thumbnail.getBoundingClientRect();
       const opacity = getComputedStyle(thumbnail).opacity;
       const before = grid.isConnected ? entries.map(entry => entry.getBoundingClientRect()) : [];
       const next = render();
-      const landing = next?.querySelector(`[data-result-item="${current}"]`);
+      const landing = next?.querySelector(`[data-result-item="${index}"]`);
       if (reducedMotion || !landing) {
         thumbnail.remove();
         return;

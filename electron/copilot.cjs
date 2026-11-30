@@ -4,6 +4,7 @@ const { basename, delimiter, isAbsolute, join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { promisify } = require('node:util');
 const { CodexError: AgentError, runCli, runWithArtifacts, structuredReply } = require('./codex.cjs');
+const { runTimeoutMs } = require('../src/run-limits.js');
 
 const provider = 'GitHub Copilot';
 const executeFile = promisify(execFile);
@@ -122,7 +123,7 @@ async function runCopilot(root, request, { signal, report, executablePath } = {}
     const reportComment = () => {
       if (pending && !structuredReply(pending)) report?.({ kind:'message', text:pending });
     };
-    const run = await runCli(executable, args, { cwd:workspace, prompt, timeout:600000, signal, agentName:provider,
+    const run = await runCli(executable, args, { cwd:workspace, prompt, timeout:runTimeoutMs(request.timeoutMs), signal, supervised:true, agentName:provider,
       onEvent(event) {
         const detail = event.data;
         if (event.type === 'assistant.turn_start') report?.({ kind:'status', text:'Processing the request…' });

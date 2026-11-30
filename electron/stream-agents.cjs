@@ -3,6 +3,7 @@ const { mkdtemp, stat, writeFile } = require('node:fs/promises');
 const { basename, delimiter, isAbsolute, join } = require('node:path');
 const { promisify } = require('node:util');
 const { CodexError: AgentError, runCli, runWithArtifacts, structuredReply } = require('./codex.cjs');
+const { runTimeoutMs } = require('../src/run-limits.js');
 
 const executeFile = promisify(execFile);
 const streamAgents = new Map([
@@ -148,7 +149,7 @@ async function runStreamAgent(root, request, { signal, report, executablePath } 
     let diagnostic = '';
     let failed = false;
     report?.({ kind:'status', text:`Waiting for ${provider}…` });
-    const run = await runCli(executable, args, { cwd:workspace, prompt:input, timeout:600000, signal, agentName:provider,
+    const run = await runCli(executable, args, { cwd:workspace, prompt:input, timeout:runTimeoutMs(request.timeoutMs), signal, supervised:true, agentName:provider,
       onEvent(event) {
         const kind = event.event || event.type;
         const step = event.step_update;

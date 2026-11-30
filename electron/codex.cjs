@@ -6,9 +6,10 @@ const { homedir } = require('node:os');
 const { basename, delimiter, extname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const { createInterface } = require('node:readline');
 const { promisify } = require('node:util');
-const { nativeImage } = require('electron');
+const { app, nativeImage } = require('electron');
 const { mediaType } = require('./media.cjs');
 const { version } = require('../package.json');
+const { runTimeoutMs } = require('../src/run-limits.js');
 const inputRoutes = import('../src/agent-inputs.js');
 
 const imageTypes = { png: 'png', jpeg: 'jpg', webp: 'webp', gif: 'gif', bmp: 'bmp' };
@@ -16,8 +17,10 @@ const outputTypes = { '.png': 'png', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.webp': '
 const fileKinds = ['image', 'file', 'project', 'audio', 'video'];
 const maxImageBytes = 15 * 1024 * 1024;
 const sessions = new Set();
+const supervisedProcesses = new WeakSet();
 const reasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const codexModelId = /^[a-z0-9][a-z0-9._-]{0,99}$/i;
+const windowsFailFast = 0xc0000409;
 const schema = {
   type: 'object', additionalProperties: false, required: ['kind', 'text', 'path', 'files', 'items'],
   properties: {
@@ -42,6 +45,8 @@ class CodexError extends Error {
 }
 
 const executeFile = promisify(execFile);
+const codexVersions = new Map();
+let storePathLookup;
 
 async function storeCodexPath() {
   if (process.platform !== 'win32' || !process.env.SystemRoot) return null;
@@ -72,26 +77,69 @@ async function accessibleCodex(candidate) {
   catch { return false; }
 }
 
+async function detectedCodexVersion(executable) {
+  const metadata = await stat(executable).catch(() => null);
+  if (!metadata) return null;
+  const cached = codexVersions.get(executable);
+  if (cached?.mtimeMs === metadata.mtimeMs) return cached.detected;
+  const detected = executeFile(executable, ['--version'], { windowsHide:true, timeout:3500 })
+    .then(({ stdout }) => {
+      const numbers = /^codex-cli\s+(\d+)\.(\d+)\.(\d+)\b/i.exec(stdout.trim());
+      return numbers ? numbers.slice(1).map(Number) : null;
+    }, () => null);
+  codexVersions.set(executable, { mtimeMs:metadata.mtimeMs, detected });
+  return detected;
+}
+
 async function findCodex(preferred) {
+  for (const candidate of new Set([preferred, process.env.ORBIT_CODEX_PATH])) {
+    if (await accessibleCodex(candidate)) return candidate;
+  }
   const appData = process.env.LOCALAPPDATA;
   const installed = appData && join(appData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
   const directories = (process.env.PATH || '').split(delimiter).filter(isAbsolute);
   const npmDirectories = new Set(directories);
   if (process.env.APPDATA) npmDirectories.add(join(process.env.APPDATA, 'npm'));
   if (process.env.NPM_CONFIG_PREFIX && isAbsolute(process.env.NPM_CONFIG_PREFIX)) npmDirectories.add(process.env.NPM_CONFIG_PREFIX);
-  const candidates = [preferred, process.env.ORBIT_CODEX_PATH, installed,
+  const candidates = [installed,
     ...directories.map(dir => join(dir, 'codex.exe')), ...npmCodexPaths([...npmDirectories])];
+  let standalone;
   for (const candidate of new Set(candidates)) {
-    if (await accessibleCodex(candidate)) return candidate;
+    if (!await accessibleCodex(candidate)) continue;
+    standalone = candidate;
+    break;
   }
-  const store = await storeCodexPath();
-  if (await accessibleCodex(store)) return store;
+  const store = await (storePathLookup ||= storeCodexPath().finally(() => { storePathLookup = null; }));
+  if (await accessibleCodex(store)) {
+    if (!standalone) return store;
+    if (store.toLowerCase() !== standalone.toLowerCase()) {
+      const [desktopVersion, standaloneVersion] = await Promise.all([
+        detectedCodexVersion(store), detectedCodexVersion(standalone)
+      ]);
+      if (desktopVersion && standaloneVersion) {
+        for (let i = 0; i < desktopVersion.length; i++) {
+          if (desktopVersion[i] !== standaloneVersion[i]) return desktopVersion[i] > standaloneVersion[i] ? store : standalone;
+        }
+      }
+    }
+  }
+  if (standalone) return standalone;
   throw new CodexError('Codex CLI was not found.', 'unavailable');
+}
+
+function spawnAgentProcess(executable, args, cwd, supervised) {
+  const options = { cwd, windowsHide:true, stdio:['pipe', 'pipe', 'pipe'] };
+  if (!supervised || process.platform !== 'win32') return spawn(executable, args, options);
+  const host = app?.isPackaged ? join(process.resourcesPath, 'appsis-agent-host.exe')
+    : join(__dirname, '..', 'out', 'agent-host', 'appsis-agent-host.exe');
+  const child = spawn(host, [String(process.pid), executable, ...args], options);
+  supervisedProcesses.add(child);
+  return child;
 }
 
 function stopProcess(child) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== 'win32') { child.kill(); return; }
+  if (supervisedProcesses.has(child) || process.platform !== 'win32') { child.kill(); return; }
   const executable = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
   const terminator = spawn(executable, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
   terminator.once('error', () => child.kill());
@@ -121,18 +169,75 @@ function publicUpdate(event, report) {
   if (text && !/^(?:```|\{)/.test(text)) report({ kind: 'message', text: text.slice(0, 1200) });
 }
 
-function runCli(executable, args, { cwd, prompt = '', timeout, signal, report, onEvent, agentName = 'Codex' }) {
+function isCompleteFinalReply(reply) {
+  if (reply?.kind === 'list') return Array.isArray(reply.items);
+  if (reply?.kind === 'text' || reply?.kind === 'error') return typeof reply.text === 'string';
+  return fileKinds.includes(reply?.kind) && typeof reply.path === 'string' && Boolean(reply.path.trim());
+}
+
+function runCli(executable, args, { cwd, prompt = '', timeout, signal, report, onEvent, agentName = 'Codex', supervised = false, finalResultPath }) {
   return new Promise((resolveRun, reject) => {
     checkStopped(signal);
-    const child = spawn(executable, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawnAgentProcess(executable, args, cwd, supervised);
     sessions.add(child);
     let diagnostic = '';
-    let timedOut = false;
     let threadId = '';
-    const abort = () => stopProcess(child);
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
-    const timer = setTimeout(() => { timedOut = true; abort(); }, timeout);
+    let finished = false;
+    let drainTimer;
+    let resultCandidate;
+    const finish = (error, code, reply) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(drainTimer);
+      clearInterval(resultPoll);
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else if (reply) resolveRun({ reply, threadId });
+      else if (supervisedProcesses.has(child) && code === 125 && diagnostic.startsWith('Appsis agent host:')) {
+        reject(new CodexError(diagnostic.trim()));
+      }
+      else resolveRun({ code, diagnostic, threadId });
+    };
+    const releasePipes = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const stop = (error, reply) => {
+      finish(error, null, reply);
+      stopProcess(child);
+      releasePipes();
+    };
+    // Codex can write its final response before the CLI exits. Give it time to
+    // exit normally, then recover the response if only process shutdown stalled.
+    async function finishFromFile(timeoutError) {
+      let reply;
+      try {
+        const { size, mtimeMs } = await stat(finalResultPath);
+        if (finished) return;
+        if (!timeoutError) {
+          const stamp = `${size}:${mtimeMs}`;
+          if (resultCandidate?.stamp !== stamp) {
+            resultCandidate = { stamp, seenAt:performance.now(), checked:false };
+            return;
+          }
+          if (resultCandidate.checked || performance.now() - resultCandidate.seenAt < 1500) return;
+          resultCandidate.checked = true;
+        }
+        if (size) reply = JSON.parse(await readFile(finalResultPath, 'utf8'));
+      } catch { /* Codex may still be writing its final response. */ }
+      if (finished) return;
+      if (isCompleteFinalReply(reply) && child.exitCode == null && child.signalCode == null) stop(null, reply);
+      else if (timeoutError) stop(timeoutError);
+    }
+    const abort = () => stop(new CodexError('Task stopped.', 'cancelled'));
+    const timer = setTimeout(() => {
+      const error = new CodexError(`${agentName} timed out.`);
+      if (finalResultPath) void finishFromFile(error);
+      else stop(error);
+    }, timeout);
+    const resultPoll = finalResultPath ? setInterval(() => { void finishFromFile(); }, 750) : undefined;
     const events = createInterface({ input: child.stdout });
     events.on('line', line => {
       if (!report && !onEvent && (threadId || !line.includes('thread.started'))) return;
@@ -148,19 +253,26 @@ function runCli(executable, args, { cwd, prompt = '', timeout, signal, report, o
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-12000); });
     child.stdin.on('error', () => {});
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      sessions.delete(child);
-    };
-    child.once('error', error => { cleanup(); reject(error); });
-    child.once('close', code => {
-      cleanup();
-      if (signal?.aborted) { reject(new CodexError('Task stopped.', 'cancelled')); return; }
-      if (timedOut) reject(new CodexError(`${agentName} timed out.`));
-      else resolveRun({ code, diagnostic, threadId });
+    child.once('error', error => {
+      if (!child.pid) sessions.delete(child);
+      finish(error);
     });
-    child.stdin.end(prompt, 'utf8');
+    child.once('exit', code => {
+      sessions.delete(child);
+      if (finished) return;
+      // Descendants can retain inherited pipes after the CLI itself has exited.
+      drainTimer = setTimeout(() => {
+        finish(null, code);
+        releasePipes();
+      }, 750);
+    });
+    child.once('close', code => {
+      sessions.delete(child);
+      finish(null, code);
+    });
+    signal?.addEventListener('abort', abort, { once:true });
+    if (signal?.aborted) abort();
+    else child.stdin.end(prompt, 'utf8');
   });
 }
 
@@ -199,11 +311,10 @@ async function approvalResponse(method, params, fileChanges, approve, signal) {
     : { decision:allowed ? 'accept' : 'decline' };
 }
 
-function runInteractive(executable, { cwd, output, prompt, images, outputSchema, policy, settings, signal, report, approve }) {
+function runInteractive(executable, { cwd, output, prompt, images, outputSchema, policy, settings, signal, report, approve, timeout }) {
   return new Promise((resolveTurn, reject) => {
     checkStopped(signal);
-    const child = spawn(executable, ['app-server', '--listen', 'stdio://', '-c', 'windows.sandbox="unelevated"'],
-      { cwd, windowsHide:true, stdio:['pipe', 'pipe', 'pipe'] });
+    const child = spawnAgentProcess(executable, ['app-server', '--listen', 'stdio://', '-c', 'windows.sandbox="unelevated"'], cwd, true);
     sessions.add(child);
     const approvalController = new AbortController();
     const fileChanges = new Map();
@@ -226,7 +337,8 @@ function runInteractive(executable, { cwd, output, prompt, images, outputSchema,
       else resolveTurn(result);
     };
     const abort = () => finish(new CodexError('Task stopped.', 'cancelled'));
-    const timer = setTimeout(() => finish(new CodexError('Codex timed out.')), 600000);
+    const timer = setTimeout(() => finish(new CodexError(lastMessage
+      ? 'Codex sent a reply but did not confirm completion.' : 'Codex timed out.')), timeout);
     signal?.addEventListener('abort', abort, { once:true });
     if (signal?.aborted) abort();
     child.stdin.on('error', () => {});
@@ -235,6 +347,10 @@ function runInteractive(executable, { cwd, output, prompt, images, outputSchema,
     child.once('error', error => finish(error));
     child.once('close', code => {
       if (finished) return;
+      if (code === 125 && diagnostic.startsWith('Appsis agent host:')) {
+        finish(new CodexError(diagnostic.trim()));
+        return;
+      }
       try { checkExit(code || 1, diagnostic); }
       catch (error) { finish(error); }
     });
@@ -572,12 +688,13 @@ async function runCodex(root, request, { signal, report, approve, executablePath
     const executable = await findCodex(executablePath);
     const settings = request.codexSettings;
     const policy = interactivePolicy(settings);
+    const timeout = runTimeoutMs(request.timeoutMs);
     const schemaPath = join(temporary, 'schema.json');
     const resultPath = join(temporary, 'result.json');
     cleanup.push(schemaPath, resultPath);
     let run;
     if (policy) {
-      run = await runInteractive(executable, { cwd:workspace, output, prompt, images, outputSchema, policy, settings, signal, report, approve });
+      run = await runInteractive(executable, { cwd:workspace, output, prompt, images, outputSchema, policy, settings, signal, report, approve, timeout });
     } else {
       await writeFile(schemaPath, JSON.stringify(outputSchema), 'utf8');
       const approvals = settings?.approvalMode === 'auto' || settings?.approveForMe === true
@@ -589,7 +706,14 @@ async function runCodex(root, request, { signal, report, approve, executablePath
       if (typeof settings?.model === 'string' && codexModelId.test(settings.model)) args.push('--model', settings.model);
       if (reasoningEfforts.includes(settings?.effort)) args.push('-c', `model_reasoning_effort="${settings.effort}"`);
       for (const image of images) args.push('--image', image);
-      run = await runCli(executable, [...args, '-'], { cwd:workspace, prompt, timeout:600000, signal, report });
+      run = await runCli(executable, [...args, '-'], { cwd:workspace, prompt, timeout, signal, report, supervised:true,
+        finalResultPath:resultPath });
+      if (run.reply) return { reply:run.reply, threadId:run.threadId };
+      if (process.platform === 'win32' && (run.code >>> 0) === windowsFailFast) {
+        // The Windows runtime can abort in shutdown after committing the final reply.
+        const reply = await readFile(resultPath, 'utf8').then(JSON.parse).catch(() => null);
+        if (isCompleteFinalReply(reply)) return { reply, threadId:run.threadId };
+      }
       checkExit(run.code, run.diagnostic);
     }
     checkStopped(signal);

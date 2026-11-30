@@ -2,38 +2,46 @@ import { createDotGrid, defaultDotSettings, normalizeDotSettings } from './dot-g
 import { icon } from './icons.js';
 import { alignNode } from './node-alignment.js';
 import { separateNodes } from './node-separation.js';
-import { isImageSource, nodeLabels, normalizeArtifact, outputKind, resultArtifact, resultItems } from './artifacts.js';
-import { loadState, hydrateState, saveState, newProject, newNode, uid } from './store.js';
+import { edgeOutputSelection, isImageSource, nodeLabels, normalizeArtifact, outputGroupArtifact, outputKind, resultArtifact, resultItems, splitResult } from './artifacts.js';
+import { initialState, loadState, hydrateState, saveState, newProject, newNode, uid } from './store.js';
 import { backend, setBackendAdapter, BackendCancelledError, BackendNotConnectedError } from './api.js';
 import { syncMediaCards } from './media-player.js';
 import { bindPanelSizes } from './panel-sizes.js';
-import { executeSubspace, graphTree } from './subspaces.js';
+import { executeSubspace, graphTree, workflowPlan } from './subspaces.js';
 import { bindEdgeCursor, findEdgeHit } from './edge-cursor.js';
 import { applyUndo, captureFields, captureGeometry, indexedItems, rememberGeometry, rememberInsertion, rememberUndo, restoreIndexed } from './canvas-undo.js';
 import { agentNumbers } from './agent-order.js';
 import { agentCanReadLocalInputs, agentInputProblem, imageInputAsFile } from './agent-inputs.js';
-import { acceptsListItem, appendListItem, extractListItem, isFeedList, isVisualMedia, prependListItems, removeListItem,
-  resultListFields, shiftListItemEdges, standaloneListItem } from './result-list.js';
+import { acceptsListItem, appendListItem, extractListItem, insertListItems, isFeedList, isVisualMedia, nodeForListItem,
+  removeListItem, resultListFields, shiftListItemEdges, standaloneListItem } from './result-list.js';
 import { createListInsertion } from './list-insertion.js';
+import { groupArtifact, groupDataMembers, groupMembers, groupSelection, isCanvasGroup, packOutputCards } from './groups.js';
+import { RUN_IDLE_NOTICE_MS, RUN_TIMEOUT_MS } from './run-limits.js';
+import { MAX_WORKSPACE_LENGTH } from './workspace-format.js';
 
 const esc = (value = '') => String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const $ = (selector) => document.querySelector(selector);
-const [desktopRaw, cachedCodexModels, defaultProjectLocation] = await Promise.all([
-  window.desktop?.loadState?.().catch(() => null),
+const [desktopLoad, cachedCodexModels, defaultProjectLocation] = await Promise.all([
+  window.desktop?.loadState?.().then(raw => ({ raw }), () => ({ failed:true })),
   window.desktop?.codexModels?.().catch(() => []) ?? [],
   window.desktop?.defaultProjectLocation?.().catch(() => null)
 ]);
-const firstRun = window.desktop?.loadState ? desktopRaw == null : false;
-const state = window.desktop?.loadState ? hydrateState(desktopRaw) : loadState();
+const firstRun = desktopLoad?.raw === null;
+const backupWorkspace = typeof desktopLoad?.raw?.backup === 'string' ? desktopLoad.raw.backup : null;
+const loadedWorkspace = desktopLoad?.raw != null ? hydrateState(backupWorkspace ?? desktopLoad.raw, () => null) : null;
+const workspaceReadOnly = Boolean(desktopLoad && !firstRun && (backupWorkspace || !loadedWorkspace));
+const state = desktopLoad ? loadedWorkspace || initialState() : loadState();
 let codexModels = cachedCodexModels;
 if (firstRun && window.desktop?.codexConnectionStatus) state.codexSetup = 'pending';
 const dom = {
-  stage: $('#canvasStage'), surface: $('#canvasSurface'), nodes: $('#nodeLayer'), edges: $('#edgeLayer'), draft: $('#draftEdge'),
+  stage: $('#canvasStage'), surface: $('#canvasSurface'), nodes: $('#nodeLayer'), groups: $('#groupLayer'), edges: $('#edgeLayer'), draft: $('#draftEdge'),
   chat: $('#chatMessages'), modal: $('#modalRoot'), toast: $('#toast'), windowStatus: $('#windowStatus')
 };
 const refreshEdgeCursor = bindEdgeCursor(dom.stage, $('#edgeCutCursor'));
 const agentActivity = new WeakMap();
 const activeAgentRuns = new WeakSet();
+const queuedWorkflowNodes = new WeakSet();
+const workflowVisuals = new Set();
 const chatAgentFilters = new WeakMap();
 const liveChatStages = new WeakMap();
 const builtInChatAgent = { id:'agent-codex', name:'Codex', provider:'Codex' };
@@ -88,6 +96,7 @@ const expandedFeedTexts = new WeakSet();
 const mediaItemKeys = new WeakMap();
 let mediaItemCount = 0;
 const resultRequests = new WeakMap();
+const hiddenRuns = new WeakMap();
 const activityLabels = {
   idle: 'Idle', running: 'Working…', complete: 'Complete',
   disconnected: 'Agent not connected', failed: 'Task failed', stopped: 'Stopped', interrupted: 'Interrupted'
@@ -105,15 +114,13 @@ const permissionChoices = [
 let selection = null;
 let selectedNodes = new Set();
 let selectedList = null;
+let feedEntryUnderResizeHandle = null;
 let pointerMode = null;
 let lastCanvasPoint = null;
 const dotGrid = createDotGrid($('#dotGrid'), dom.stage, state.dotGrid);
 let toastTimeout = null;
 let contextMenu = null;
 let contextMenuAnchor = null;
-let dictation = null;
-let voiceInterval = null;
-let pendingFiles = [];
 let codexConnected = false;
 let clipboardNode = null;
 let nativePaste = null;
@@ -126,6 +133,10 @@ const graphOwner = graph => state.projects.find(root => [...graphTree(root)].inc
 const containsGraph = graph => Boolean(graphOwner(graph));
 const currentNode = () => project()?.nodes.find(n => n.id === selection);
 let saveTimer = null;
+let saveInProgress;
+let editRevision = 0;
+let savedRevision = 0;
+let workspacePreviewCache = new Map();
 let lastStorageWarning = '';
 function updateFilePaths(updates) {
   if (!updates?.length) return;
@@ -146,21 +157,59 @@ function updateFilePaths(updates) {
   }
 }
 
-async function saveDesktop() {
+async function serializeWorkspace(value) {
+  if (!window.desktop?.storeWorkspacePreview) return { serialized:JSON.stringify(value) };
+  const images = new Map();
+  const marker = uid('pending-preview');
+  const snapshot = JSON.stringify(value, (key, data) => {
+    if (key !== 'image' || typeof data !== 'string' || data.length <= 350_000 || !isImageSource(data)) return data;
+    if (!images.has(data)) images.set(data, images.size);
+    return `${marker}:${images.get(data)}`;
+  });
+  const cached = new Map();
+  const refs = [];
+  for (const data of images.keys()) {
+    const ref = workspacePreviewCache.get(data) || await window.desktop.storeWorkspacePreview(data);
+    cached.set(data, ref);
+    refs.push(ref);
+  }
+  return { serialized:snapshot.replace(new RegExp(`${marker}:(\\d+)`, 'g'), (_, index) => refs[Number(index)]),
+    images:cached };
+}
+
+function saveDesktop() {
+  if (workspaceReadOnly) return Promise.resolve(false);
   clearTimeout(saveTimer);
-  try {
-    const report = await window.desktop.saveState(JSON.stringify(state));
-    updateFilePaths(report?.updates);
-    const warning = report?.failed ? 'Could not update the project folders.'
-      : report?.missing ? 'Some files could not be saved in their project folder.' : '';
-    if (warning && warning !== lastStorageWarning) toast(warning);
-    lastStorageWarning = warning;
-    return true;
-  } catch { toast('Could not save the project to disk.'); return false; }
+  saveTimer = undefined;
+  const revision = editRevision;
+  const save = async () => {
+    try {
+      const { serialized, images } = await serializeWorkspace(state);
+      const report = await window.desktop.saveState(serialized);
+      if (images) workspacePreviewCache = images;
+      updateFilePaths(report?.updates);
+      const warning = report?.failed ? 'Could not update the project folders.'
+        : report?.missing ? 'Some files could not be saved in their project folder.' : '';
+      if (warning && warning !== lastStorageWarning) toast(warning);
+      lastStorageWarning = warning;
+      savedRevision = Math.max(savedRevision, revision);
+      return true;
+    } catch (error) {
+      toast(/Invalid workspace size/.test(error?.message) ? 'The workspace is too large to save. Remove or export large media first.'
+        : 'Could not save the project to disk.');
+      return false;
+    }
+  };
+  saveInProgress = saveInProgress ? saveInProgress.then(save) : save();
+  const current = saveInProgress;
+  void current.finally(() => { if (saveInProgress === current) saveInProgress = undefined; });
+  return current;
 }
 
 function persist(immediate = false) {
+  if (workspaceReadOnly) return;
   if (window.desktop?.saveState) {
+    editRevision++;
     clearTimeout(saveTimer);
     if (immediate) void saveDesktop();
     else saveTimer = setTimeout(saveDesktop, 180);
@@ -170,6 +219,7 @@ function toast(message) { dom.toast.textContent = message; dom.toast.classList.r
 function injectIcons(root = document) { root.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
 
 function renderWindowStatus() {
+  if (workspaceReadOnly) return;
   const activity = agentActivity.get(project());
   const label = activityLabels[activity?.pending ? 'running' : activity?.outcome || 'idle'];
   if (dom.windowStatus.textContent !== label) dom.windowStatus.textContent = label;
@@ -302,12 +352,15 @@ function renderAgentList() {
   }).join('');
 }
 
-const nodeIcon = { prompt: 'node-text', text: 'node-text', reference: 'node-image', image: 'node-image',
+const nodeIcon = { group:'node-group', prompt: 'node-text', text: 'node-text', reference: 'node-image', image: 'node-image',
   list: 'node-list', audio: 'node-audio', video: 'node-video', subspace: 'node-space', input: 'node-input',
   output: 'node-output', agent: 'chat-agent', result: 'chat-file', file: 'chat-file', project: 'folder-outline' };
 const canvasStyle = getComputedStyle(dom.stage);
 const AGENT_CARD_WIDTH = parseFloat(canvasStyle.getPropertyValue('--agent-card-width'));
 const AGENT_CARD_HEIGHT = parseFloat(canvasStyle.getPropertyValue('--agent-card-height'));
+const TEXT_LIST_WIDTH = parseFloat(canvasStyle.getPropertyValue('--text-list-width'));
+const GROUP_PADDING = 28;
+const GROUP_HEADER_GAP = 8;
 const AUDIO_CARD_WIDTH = parseFloat(canvasStyle.getPropertyValue('--audio-card-width'));
 const SUBSPACE_CARD_WIDTH = parseFloat(canvasStyle.getPropertyValue('--subspace-card-width'));
 const NOTE_CARD_WIDTH = parseFloat(canvasStyle.getPropertyValue('--note-card-width'));
@@ -356,8 +409,16 @@ function nodeTitle(node, artifact, ordinal) {
   if (node.type === 'subspace') return node.space?.name || nodeLabels.subspace;
   if (node.type === 'agent') return (node.customTitle && node.title) || (ordinal ? `${nodeLabels.agent} ${ordinal}` : nodeLabels.agent);
   if (node.customTitle && node.title) return node.title;
+  if (node.explicitOutput) return nodeLabels.output;
+  if (node.type === 'group') return nodeLabels.group;
+  const artifactKind = node.outputMemberKind || node.outputArtifactKind;
+  if (artifact?.kind === 'list' && nodeLabels[artifactKind]) return `${nodeLabels[artifactKind]} List`;
   if (artifact && (!node.title || node.title === nodeLabels.result)) return nodeLabels[artifact.kind];
   return node.title || nodeLabels[node.type];
+}
+
+function textDocumentButton() {
+  return `<button type="button" class="icon-button text-document-button" data-open-text title="Open full text" aria-label="Open full text">${icon('scan')}</button>`;
 }
 
 function feedTextCard(node, artifact, index) {
@@ -368,6 +429,7 @@ function feedTextCard(node, artifact, index) {
       ${open ? `aria-expanded="true" aria-controls="${esc(controls)}" aria-label="Collapse text"` : ''}>
       <span class="feed-text-preview">${esc(artifact.text || 'Text…')}</span>${icon('chevron')}
     </button>
+    ${textDocumentButton()}
     <div class="feed-text-content" id="${esc(controls)}" data-feed-content ${open ? '' : 'hidden'}>
       ${artifact.editable ? `<textarea data-result-text="${index}" class="list-text-editor" aria-label="Text ${index + 1}" placeholder="Text…" spellcheck="false">${esc(artifact.text)}</textarea>`
         : `<div class="feed-text-full" tabindex="0">${esc(artifact.text)}</div>`}
@@ -739,6 +801,29 @@ function reasoningControl(slider) {
   return effort;
 }
 
+const runModes = {
+  workflow:{ label:'Run workflow', icon:'workflow' },
+  node:{ label:'Run this node', icon:'send' }
+};
+
+function runControls(node, disabled, draft = false) {
+  const activeOutput = hiddenRuns.get(node);
+  if (activeOutput) return `<div class="agent-run-state">
+    ${runIdleNotice(activeOutput)}
+    <button type="button" class="agent-run" data-stop-result="${esc(activeOutput.id)}"
+      ${resultRequests.get(activeOutput)?.stopping ? 'disabled' : ''}>${icon('stop')} Stop</button>
+  </div>`;
+  const blocked = disabled || queuedWorkflowNodes.has(node) ? ' disabled' : '';
+  const mode = node.runMode === 'node' ? runModes.node : runModes.workflow;
+  return `<div class="run-controls">
+    <button type="button" class="agent-run" data-run-node="${esc(node.id)}" aria-label="${draft ? 'Draft' : mode.label}"
+      title="${draft ? 'Claude Code is a draft' : mode.label}"${blocked}>
+      ${draft ? '' : `<span class="run-mode-icon" aria-hidden="true">${icon(mode.icon)}</span>`}<span>${draft ? 'Draft' : 'Run'}</span></button>
+    ${draft ? '' : `<button type="button" class="run-options" data-run-options="${esc(node.id)}" aria-haspopup="menu"
+      aria-expanded="false" aria-label="Run options" title="Run options"${blocked}>${icon('chevron')}</button>`}
+  </div>`;
+}
+
 function agentCard(node) {
   const agent = state.agents.find(item => item.id === node.agentId);
   const disabled = activeAgentRuns.has(node) ? ' disabled' : '';
@@ -749,7 +834,7 @@ function agentCard(node) {
     <button type="button" class="agent-picker" data-agent-choice title="${esc(agent?.name || 'Choose an agent')}" aria-haspopup="menu" aria-expanded="false"${disabled}>
       ${pickerValue(agent?.name || 'Choose an agent')}
     </button>
-    <button type="button" class="agent-run" data-run-node="${esc(node.id)}"${disabled || (!agent || draft ? ' disabled' : '')}><span>${draft ? 'Draft' : 'Run'}</span>${draft ? '' : icon('send')}</button>
+    ${runControls(node, Boolean(disabled) || !agent || draft, draft)}
   </div>`;
   const iterations = `<div class="agent-setting agent-iterations">
     <span class="agent-setting-label">Iterations</span>
@@ -921,8 +1006,8 @@ function artifactCard(node, artifact, item = null) {
   if (artifact.kind === 'text') {
     if (item !== null) return feedTextCard(node, artifact, item);
     if (artifact.editable) return `<textarea class="node-card text-result list-text-editor" data-result-text="${item ?? ''}"
-      aria-label="${item === null ? 'Node text' : `Text ${item + 1}`}" spellcheck="false">${esc(artifact.text)}</textarea>`;
-    return `<div class="node-card text-result" ${grab}>${esc(artifact.text)}</div>`;
+      aria-label="Node text" spellcheck="false">${esc(artifact.text)}</textarea>${textDocumentButton()}`;
+    return `<div class="node-card text-result" ${grab}>${esc(artifact.text)}</div>${textDocumentButton()}`;
   }
   if (artifact.kind === 'list') return resultGrid(node, []);
   if (artifact.kind === 'audio' || artifact.kind === 'video') return mediaCard(node, artifact, item);
@@ -939,12 +1024,22 @@ function elapsedTime(startedAt) {
   return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
 }
 
+function runIsQuiet(execution, now = performance.now()) {
+  return Boolean(execution && !execution.stopping && now - execution.lastUpdate >= RUN_IDLE_NOTICE_MS);
+}
+
+function runIdleNotice(result) {
+  return `<span class="run-idle-notice" role="status" data-run-idle="${esc(result.id)}"
+    ${runIsQuiet(resultRequests.get(result)) ? '' : 'hidden'}>No recent updates</span>`;
+}
+
 function pendingResult(node, grab) {
   if (node.status === 'running') {
     const stopping = resultRequests.get(node)?.stopping;
     return `<div class="node-card result-preview result-working" ${grab}>
       <div class="result-working-copy">
         <span class="result-stage" data-result-stage>${esc(stopping ? 'Stopping…' : node.progress || 'Working…')}</span>
+        ${runIdleNotice(node)}
         <span class="result-elapsed" data-elapsed-since="${node.startedAt}">${elapsedTime(node.startedAt)}</span>
       </div>
       <button type="button" class="result-stop" data-stop-result="${esc(node.id)}" aria-label="Stop" title="Stop" ${stopping ? 'disabled' : ''}>${icon('stop')}</button>
@@ -956,10 +1051,26 @@ function pendingResult(node, grab) {
   return `<div class="node-card result-preview" ${grab}>${icon('file-preview')}</div>`;
 }
 
-function resultGrid(node, items) {
+function nodeHeading(glyph, title) {
+  return `<span class="node-heading-icon">${icon(glyph)}</span><span class="node-title">${esc(title)}</span>`;
+}
+
+function nodeOutputButton(node) {
+  const connecting = pointerMode?.type === 'connect' && pointerMode.from === node.id && pointerMode.item === null;
+  return `<button type="button" class="icon-button node-connect${connecting ? ' connecting' : ''}"
+    data-connect-from="${esc(node.id)}"
+    aria-label="Connect output" title="Drag to connect"><span class="node-connect-visual">${icon('connect-arrow')}</span></button>`;
+}
+
+function listAddTextButton() {
+  return `<button type="button" class="secondary-button list-add" data-list-add>${icon('plus')}<span>Add text</span></button>`;
+}
+
+function resultGrid(node, items, { positions, groupKind } = {}) {
   const active = selectedList === node ? node.activeResult : null;
   const feed = isFeedList(items);
-  const tiles = items.map((artifact, index) => {
+  const tiles = items.map((artifact, localIndex) => {
+    const index = positions?.[localIndex] ?? localIndex;
     const label = `${nodeLabels[artifact.kind] || 'Item'} ${index + 1}`;
     const selected = index === active;
     const slot = `${node.results?.length || node.images?.length > 1 ? 'result' : 'list'}:${index}`;
@@ -974,14 +1085,15 @@ function resultGrid(node, items) {
             aria-label="Show ${esc(label)} in folder" title="Show in folder">${icon('folder-outline')}</button>` : ''}
         </div></div>
         <button type="button" class="icon-button node-connect result-connect" data-connect-from="${esc(node.id)}" data-connect-item="${index}"
-          aria-label="Connect ${esc(label)}" title="Drag to connect ${esc(label)}">${icon('connect-arrow')}</button></div>`;
+          aria-label="Connect ${esc(label)}" title="Drag to connect ${esc(label)}">${feed
+            ? `<span class="node-connect-visual">${icon('connect-arrow')}</span>` : icon('connect-arrow')}</button></div>`;
   });
   const rows = [];
   const columns = feed ? 1 : 3;
   for (let start = 0; start < tiles.length; start += columns) rows.push(tiles.slice(start, start + columns).join(''));
-  return `<div class="node-card result-grid${feed ? ' feed-grid' : ''}${items.some(isVisualMedia) ? ' visual-grid' : ''}" style="--result-columns:${Math.max(1, Math.min(columns, items.length))}" data-drag-node="${esc(node.id)}">
+  return `<div class="node-card result-grid${feed ? ' feed-grid' : ''}${items.some(isVisualMedia) ? ' visual-grid' : ''}" style="--result-columns:${Math.max(1, Math.min(columns, items.length))}" data-drag-node="${esc(node.id)}"${groupKind ? ` data-output-group="${esc(groupKind)}"` : ''}>
     ${rows.map(row => `<div class="result-row">${row}</div>`).join('')}${!tiles.length
-      ? '<div class="feed-empty">Paste text or drop an audio node</div>' : ''}</div>`;
+      ? '<div class="feed-empty">Drop or paste an item</div>' : ''}</div>`;
 }
 
 function nodeMarkup(node, numbers) {
@@ -1010,9 +1122,8 @@ function nodeMarkup(node, numbers) {
   const artifact = usesList ? resultArtifact(node) : normalizeArtifact(node.artifact);
   const items = usesList ? resultItems(node) : [];
   const title = nodeTitle(node, artifact, numbers.get(node.id));
-  const showResultProgress = node.type === 'result' && node.status === 'running' && Boolean(artifact);
+  const showResultProgress = node.type === 'result' && node.status === 'running' && Boolean(artifact) && !node.explicitOutput;
   const inputPort = { agent: 'data', result: 'input', subspace: 'data', output: 'output' }[node.type];
-  const connecting = pointerMode?.type === 'connect' && pointerMode.from === node.id;
   const fileSlot = nodeFileSlot(node, artifact);
   const subspaceFolder = node.type === 'subspace' && node.space?.id && window.desktop?.openGraphFolder;
   const folderLabel = subspaceFolder ? 'Open subspace folder' : 'Show in folder';
@@ -1023,22 +1134,22 @@ function nodeMarkup(node, numbers) {
       title="${folderLabel}" aria-label="${folderLabel}">${icon('folder-outline')}</button>` : ''}
     <button type="button" class="node-chip wire-${outputKind(node) || 'result'}" data-chip-node="${esc(node.id)}"
       ${inputPort ? `data-input-port="${inputPort}"` : ''} aria-pressed="${selectedNodes.has(node.id)}">
-      <span class="node-heading-icon">${icon(nodeIcon[artifact?.kind || node.type])}</span><span class="node-title">${esc(title)}</span>
+      ${nodeHeading(nodeIcon[node.explicitOutput ? 'output' : artifact?.kind || node.type], title)}
     </button>
-    ${outputKind(node) ? `<button type="button" class="icon-button node-connect${connecting ? ' connecting' : ''}"
-      data-connect-from="${esc(node.id)}" aria-label="Connect output" title="Drag to connect"><span class="node-connect-visual">${icon('connect-arrow')}</span></button>` : ''}
+    ${outputKind(node) ? nodeOutputButton(node) : ''}
     ${node.type === 'reference' || isVisualMedia(artifact) ? '<span class="node-resolution" hidden></span>' : ''}
   </div>`;
   let body = '';
   if (node.type === 'prompt') {
-    body = `<textarea class="node-card prompt-text" data-node-body="${esc(node.id)}" aria-label="Node text" placeholder="Text…">${esc(node.body)}</textarea>`;
+    body = `<textarea class="node-card prompt-text" data-node-body="${esc(node.id)}" aria-label="Node text" placeholder="Text…">${esc(node.body)}</textarea>${textDocumentButton()}`;
   }
-  if (node.type === 'list') body = `${resultGrid(node, items)}<button type="button" class="secondary-button list-add"
-    data-list-add>${icon('plus')}<span>Add text</span></button>`;
+  if (node.type === 'list') {
+    body = `${resultGrid(node, items)}${acceptsListItem(node, { kind:'text' }) ? listAddTextButton() : ''}`;
+  }
   if (node.type === 'subspace') {
     body = `<div class="node-card agent-card subspace-card" data-drag-node="${esc(node.id)}">
       <button type="button" class="secondary-button" data-open-subspace="${esc(node.id)}">Open</button>
-      <button type="button" class="agent-run" data-run-node="${esc(node.id)}" ${activeAgentRuns.has(node) ? 'disabled' : ''}><span>Run</span>${icon('send')}</button></div>`;
+      ${runControls(node, activeAgentRuns.has(node))}</div>`;
   }
   if (node.type === 'reference') {
     body = isImageSource(node.image)
@@ -1048,9 +1159,15 @@ function nodeMarkup(node, numbers) {
       </div>`;
   }
   if (node.type === 'agent') body = agentCard(node);
-  if (node.type === 'result') {
+  if (node.explicitOutput) {
+    if (node.status === 'running' || ['failed','stopped','interrupted'].includes(node.status)) {
+      body = pendingResult(node, `data-drag-node="${esc(node.id)}"`);
+    }
+  } else if (node.type === 'result') {
     const grab = `data-drag-node="${esc(node.id)}"`;
-    body = artifact ? (artifact.kind === 'list' ? resultGrid(node, items) : artifactCard(node, artifact)) : pendingResult(node, grab);
+    body = artifact ? (artifact.kind === 'list'
+      ? resultGrid(node, items)
+      : artifactCard(node, artifact)) : pendingResult(node, grab);
     if (showResultProgress) {
       body = `<div class="result-footer result-progress">${pendingResult(node, grab)}</div>${body}`;
     } else if (artifact && ['failed', 'stopped', 'interrupted'].includes(node.status)) {
@@ -1061,30 +1178,117 @@ function nodeMarkup(node, numbers) {
     body = artifactCard(node, artifact);
   }
   const visualList = items.some(isVisualMedia);
-  const resized = !visualList && Number.isFinite(node.width) && Number.isFinite(node.height);
-  const gridWidth = isFeedList(items) ? (items.some(item => item.kind === 'audio') ? AUDIO_CARD_WIDTH : 360)
+  const autoSized = visualList || isCanvasGroup(node);
+  const resized = !autoSized && Number.isFinite(node.width) && Number.isFinite(node.height);
+  const gridWidth = isFeedList(items) ? (items.some(item => item.kind === 'audio') ? AUDIO_CARD_WIDTH : TEXT_LIST_WIDTH)
     : (node.resultGridWidth ?? node.imageGridWidth ?? 660);
   const sizing = resized ? `width:${node.width}px;--card-height:${node.height}px;`
-    : items.length && !visualList && Number.isFinite(gridWidth) ? `width:${gridWidth}px;` : '';
+    : items.length && !autoSized && Number.isFinite(gridWidth) ? `width:${gridWidth}px;` : '';
   const typedClass = node.type === 'result' ? (artifact ? `result-${artifact.kind}` : `result-${node.status || 'idle'}`) : '';
-  const runningClass = activeAgentRuns.has(node) ? 'agent-working' : '';
-  return `<article class="node ${node.type} ${typedClass} ${runningClass} ${resized ? 'resized' : ''} ${visualList ? 'visual-list' : ''} ${showResultProgress ? 'has-result-progress' : ''} ${selectedNodes.has(node.id) ? 'selected' : ''}"
-    data-node="${esc(node.id)}" style="left:${node.x}px;top:${node.y}px;${sizing}">${header}${body}${body && !visualList ? resizeFrameMarkup : ''}</article>`;
+  const runningClass = workflowNodeGlows(node) ? 'agent-working' : '';
+  return `<article class="node ${node.type} ${typedClass} ${runningClass} ${node.explicitOutput ? 'explicit-output' : ''} ${isCanvasGroup(node) ? 'canvas-group' : ''} ${resized ? 'resized' : ''} ${visualList && !node.explicitOutput ? 'visual-list' : ''} ${showResultProgress ? 'has-result-progress' : ''} ${selectedNodes.has(node.id) ? 'selected' : ''}"
+    data-node="${esc(node.id)}" style="left:${node.x}px;top:${node.y}px;${sizing}">${header}${body}${body && !autoSized ? resizeFrameMarkup : ''}</article>`;
 }
 
 const feedWidths = new WeakMap();
 const collisionSizes = new Map();
+const groupFrames = new Map();
+const pendingOutputLayouts = new WeakSet();
 const pendingCollisions = new Set();
+const preparedOutputs = new WeakSet();
 const separationAnimations = new Map();
 const reducedCanvasMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let collisionGraph;
 let collisionTimer;
 let separationFrame;
 
+function renderGroupFrames() {
+  const graph = project();
+  const articles = new Map([...dom.nodes.children].map(article => [article.dataset.node, article]));
+  const children = new Map();
+  for (const member of graph.nodes) {
+    if (!member.groupId || !articles.has(member.id)) continue;
+    if (!children.has(member.groupId)) children.set(member.groupId, []);
+    children.get(member.groupId).push(member);
+  }
+  groupFrames.clear();
+  const visiting = new Set();
+  const groupBounds = new Map();
+  function bounds(group) {
+    if (groupBounds.has(group.id)) return groupBounds.get(group.id);
+    const article = articles.get(group.id);
+    if (!article || visiting.has(group.id)) return null;
+    const held = pointerMode?.frozenGroupFrames?.get(group.id);
+    const box = nodeBounds(article);
+    visiting.add(group.id);
+    const members = (children.get(group.id) || []).map(node => isCanvasGroup(node)
+      ? bounds(node) : collisionBounds(articles.get(node.id))).filter(Boolean);
+    visiting.delete(group.id);
+    if (!members.length && group.explicitOutput) {
+      groupBounds.set(group.id, box);
+      return box;
+    }
+    const header = article.querySelector(':scope > .node-header');
+    if (!held && members.length) {
+      group.x = Math.min(...members.map(member => member.x));
+      group.y = Math.min(...members.map(member => member.y)) - header.offsetHeight - GROUP_HEADER_GAP - GROUP_PADDING;
+      article.style.left = `${group.x}px`;
+      article.style.top = `${group.y}px`;
+    }
+    const x = group.x - GROUP_PADDING;
+    const y = group.y + header.offsetHeight + GROUP_HEADER_GAP;
+    const right = Math.max(group.x + box.width + GROUP_PADDING, ...members.map(member => member.x + member.width + GROUP_PADDING));
+    const bottom = Math.max(y + 72, ...members.map(member => member.y + member.height + GROUP_PADDING));
+    const frame = held || { x, y, width:right - x, height:bottom - y };
+    groupFrames.set(group.id, frame);
+    const top = Math.min(group.y, frame.y);
+    const whole = { ...frame, y:top, height:Math.max(group.y + box.height, frame.y + frame.height) - top };
+    groupBounds.set(group.id, whole);
+    return whole;
+  }
+  graph.nodes.filter(isCanvasGroup).forEach(bounds);
+  const markup = [...groupFrames].map(([id, frame]) => {
+    const selected = selectedNodes.has(id);
+    const active = pointerMode?.groupTarget === id || selected;
+    return `<div class="group-frame${active ? ' active' : ''}${selected ? ' selected' : ''}" data-group-frame="${esc(id)}"
+      style="left:${frame.x}px;top:${frame.y}px;width:${frame.width}px;height:${frame.height}px">
+      <svg viewBox="0 0 ${frame.width} ${frame.height}"><rect x="2" y="2" width="${frame.width - 4}" height="${frame.height - 4}" rx="23"/></svg></div>`;
+  }).join('');
+  if (dom.groups.innerHTML !== markup) dom.groups.innerHTML = markup;
+}
+
+function arrangeOutputMembers(graph) {
+  let changed = false;
+  for (const output of graph.nodes) {
+    if (!pendingOutputLayouts.has(output) || output.status === 'running') continue;
+    pendingOutputLayouts.delete(output);
+    const members = groupMembers(graph, output.id);
+    const boxes = members.flatMap(node => {
+      const article = nodeChip(node.id)?.closest('.node');
+      return article ? [{ ...collisionBounds(article), node }] : [];
+    });
+    const placed = packOutputCards(boxes.filter(box => box.node.outputMemberKind)
+      .sort((a, b) => Number(b.node.outputMemberKind === 'text') - Number(a.node.outputMemberKind === 'text')), 34);
+    const header = nodeChip(output.id)?.closest('.node-header');
+    const top = Math.max(output.y + (header?.offsetHeight ?? NODE_CHIP_CENTER * 2 + 10) + GROUP_HEADER_GAP + GROUP_PADDING,
+      ...boxes.filter(box => !box.node.outputMemberKind).map(box => box.y + box.height + 34));
+    for (const card of placed) {
+      const node = card.node;
+      node.x = output.x + card.x;
+      node.y = top + card.y;
+      const article = nodeChip(node.id).closest('.node');
+      article.style.left = `${node.x}px`;
+      article.style.top = `${node.y}px`;
+    }
+    changed ||= placed.length > 0;
+  }
+  return changed;
+}
+
 function collisionBounds(article) {
   const bounds = nodeBounds(article);
   const heading = article.querySelector(':scope > .node-header > :is(.node-chip, .comment-text)');
-  if (article.classList.contains('visual-list')) {
+  if (article.matches('.visual-list:not(.explicit-output)')) {
     const widths = [...article.querySelectorAll(':scope > .visual-grid > .result-row')].map(row => {
       const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
       return [...row.children].reduce((width, entry, index) => {
@@ -1199,8 +1403,9 @@ const nodeSizeObserver = new ResizeObserver(entries => {
 });
 
 function fitResultProgress(article) {
-  const grid = article.querySelector(':scope > .visual-grid');
+  const grid = article.querySelector('.visual-grid');
   const progress = article.querySelector(':scope > .result-progress');
+  if (!grid || !progress) return;
   const tiles = grid.querySelectorAll('.visual-result > .result-tile');
   let left = Infinity, right = -Infinity;
   for (const tile of tiles) {
@@ -1210,7 +1415,7 @@ function fitResultProgress(article) {
   }
   if (right <= left) return;
   const { zoom } = project().view;
-  const offset = (left - grid.getBoundingClientRect().left) / zoom;
+  const offset = (left - article.getBoundingClientRect().left) / zoom;
   progress.style.marginInlineStart = `${offset}px`;
   progress.style.width = `${(right - left) / zoom}px`;
 }
@@ -1271,7 +1476,7 @@ function resizePrompt(textarea) {
 
 function resizeFeedText(textarea) {
   textarea.style.height = '0px';
-  textarea.style.height = `${Math.min(320, Math.max(96, textarea.scrollHeight + 3))}px`;
+  textarea.style.height = `${Math.min(320, textarea.scrollHeight + 1)}px`;
 }
 
 function fittedImageWidth(image, border = 2) {
@@ -1294,10 +1499,14 @@ function showMediaResolution(node, width, height) {
 
 function renderCanvas({ keepCollisionPositions = false } = {}) {
   if (contextMenuAnchor) closeMenu();
+  setFeedEntryUnderResizeHandle(null);
   nodeSizeObserver.disconnect();
   const previousMedia = new Map([...dom.nodes.querySelectorAll('[data-media-path]')].map(card =>
     [card.dataset.mediaKey, card]));
   const graph = project();
+  dom.stage.classList.toggle('subspace-canvas', graph !== rootProject());
+  const splitExistingOutputs = splitSavedOutputs(graph);
+  const migratedGroups = migrateOutputGroups(graph);
   if (collisionGraph !== graph || keepCollisionPositions) {
     collisionGraph = graph;
     collisionSizes.clear();
@@ -1305,7 +1514,7 @@ function renderCanvas({ keepCollisionPositions = false } = {}) {
     clearTimeout(collisionTimer);
   }
   const numbers = agentNumbers(graph);
-  dom.nodes.innerHTML = graph.nodes.map(node => nodeMarkup(node, numbers)).join('');
+  dom.nodes.innerHTML = graph.nodes.filter(node => !node.internalOutput).map(node => nodeMarkup(node, numbers)).join('');
   syncMediaCards(dom.nodes, previousMedia, (card, video) => {
     if (!video.videoHeight) return;
     const article = card.closest('.node');
@@ -1338,6 +1547,7 @@ function renderCanvas({ keepCollisionPositions = false } = {}) {
     if (img.complete) fit();
     else img.addEventListener('load', fit, { once:true });
   }
+  if (arrangeOutputMembers(graph) || splitExistingOutputs || migratedGroups) persist();
   if (keepCollisionPositions) {
     for (const article of dom.nodes.children) recordCollisionSize(article);
     pendingCollisions.clear();
@@ -1346,33 +1556,34 @@ function renderCanvas({ keepCollisionPositions = false } = {}) {
   applyView();
 }
 
-function defaultChatAgent() {
-  return state.agents.find(agent => agent.provider === 'Codex') || builtInChatAgent;
-}
-
-function chatNodeAgent(node, graph, numbers = agentNumbers(graph)) {
-  return { key:`node:${node.id}`, label:nodeTitle(node, null, numbers.get(node.id)), node,
+function chatNodeAgent(node, graph, numbers = agentNumbers(graph), scope = '') {
+  return { key:`node:${node.id}`, label:nodeTitle(node, null, numbers.get(node.id)), node, graph, scope,
     agent:state.agents.find(agent => agent.id === node.agentId) };
 }
 
-function chatAgentChoices(graph) {
-  const fallback = defaultChatAgent();
-  const agents = state.agents.includes(fallback) ? state.agents : [fallback, ...state.agents];
-  const numbers = agentNumbers(graph);
-  return [
-    ...agents.map(agent => ({ key:`agent:${agent.id}`, label:agent.name, agent })),
-    ...graph.nodes.filter(node => node.type === 'agent').map(node => chatNodeAgent(node, graph, numbers))
-  ];
+function* chatScopes(graph, scope = '') {
+  yield { graph, scope };
+  for (const node of graph.nodes) {
+    if (node.type !== 'subspace' || !node.space) continue;
+    yield* chatScopes(node.space, [scope, nodeTitle(node)].filter(Boolean).join(' › '));
+  }
 }
 
-function selectedChatAgent(graph) {
+function chatAgentChoices(graph, scopes = [...chatScopes(graph)]) {
+  return scopes.flatMap(({ graph, scope }) => {
+    const numbers = agentNumbers(graph);
+    return graph.nodes.filter(node => node.type === 'agent' || node.type === 'subspace')
+      .map(node => chatNodeAgent(node, graph, numbers, scope));
+  });
+}
+
+function selectedChatAgent(graph, choices) {
   const key = chatAgentFilters.get(graph);
-  return key ? chatAgentChoices(graph).find(item => item.key === key) : undefined;
+  return key ? (choices || chatAgentChoices(graph)).find(item => item.key === key) : undefined;
 }
 
-function isChatMessageFor(message, key, defaultKey) {
-  if (message.chatAgentKey) return message.chatAgentKey === key;
-  return key === defaultKey && ['user', 'agent'].includes(message.role);
+function chatScopeLabel(scope) {
+  return scope ? `<span class="chat-subspace-label">${esc(scope)}</span> ` : '';
 }
 
 function showChatAgentPicker(anchor) {
@@ -1382,7 +1593,7 @@ function showChatAgentPicker(anchor) {
   const options = [{ key:undefined, label:'All Agents' }, ...chatAgentChoices(graph)];
   openMenu(options.map(option => ({
     icon:option.node || !option.agent ? 'chat-agent' : providerGlyph(option.agent), label:option.label,
-    selected:option.key === selected,
+    scope:option.scope, selected:option.key === selected,
     action:() => {
       if (option.key) chatAgentFilters.set(graph, option.key);
       else chatAgentFilters.delete(graph);
@@ -1407,23 +1618,27 @@ function chatFollowsBottom() {
 
 function renderChat(forceFollow = false) {
   const graph = project();
-  const target = selectedChatAgent(graph);
-  const label = target?.label || 'All Agents';
-  $('#chatAgentLabel').textContent = label;
+  const scopes = [...chatScopes(graph)];
+  const choices = chatAgentChoices(graph, scopes);
+  const target = selectedChatAgent(graph, choices);
+  const label = [target?.scope, target?.label || 'All Agents'].filter(Boolean).join(' ');
+  $('#chatAgentLabel').innerHTML = `${chatScopeLabel(target?.scope)}${esc(target?.label || 'All Agents')}`;
   $('#chatAgentPicker').title = label;
-  $('#chatInput').setAttribute('aria-label', target ? `Message to ${label}` : 'Message to project');
   const previousScroll = dom.chat.scrollTop;
   const follow = forceFollow || chatFollowsBottom();
-  const defaultKey = `agent:${defaultChatAgent().id}`;
-  const messages = target ? graph.messages.filter(message => isChatMessageFor(message, target.key, defaultKey)) : graph.messages;
-  dom.chat.innerHTML = messages.map(m => `<div data-chat-message="${esc(m.id)}" class="message${m.role === 'activity' ? ' message-activity' : m.role === 'user' ? ' message-user' : ''}">
+  const scopesByAgent = new Map(choices.map(choice => [choice.key, choice.scope]));
+  const messages = scopes.flatMap(({ graph:source, scope }) => source.messages
+    .filter(message => message.role === 'activity' && (!message.chatAgentKey || message.chatAgentKey.startsWith('node:'))
+      && (!target || message.chatAgentKey === target.key))
+    .map(message => ({ message, scope:source !== graph ? scope : scopesByAgent.get(message.chatAgentKey) || '' })));
+  messages.sort((a, b) => (a.message.createdAt || '').localeCompare(b.message.createdAt || ''));
+  dom.chat.innerHTML = messages.map(({ message:m, scope }) => `<div data-chat-message="${esc(m.id)}" class="message message-activity">
     <div class="message-meta">
-      <span class="message-avatar ${m.role === 'user' ? '' : 'agent'}">${m.role === 'user' ? 'Y' : icon('chat-agent')}</span>
-      <span class="message-name">${esc(m.role === 'user' ? 'You' : m.agentName || (m.role === 'progress' ? 'Progress' : 'Agent'))}</span>
+      <span class="message-avatar agent">${icon('chat-agent')}</span>
+      <span class="message-name">${chatScopeLabel(scope)}${esc(m.agentName || 'Agent')}</span>
       <span class="message-time">${esc(formatTime(m.createdAt))}</span>
     </div>
-    <div class="message-body">${m.role === 'activity' ? chatActivityBody(m) : esc(m.text)}</div>
-    ${(m.attachments || []).map(a => `<span class="message-attachment">${icon('chat-file')}${esc(a.name)}</span>`).join('')}
+    <div class="message-body">${chatActivityBody(m)}</div>
   </div>`).join('');
   dom.chat.scrollTop = follow ? dom.chat.scrollHeight : previousScroll;
 }
@@ -1437,7 +1652,6 @@ function startChatActivity(p, target) {
     stageId = id;
     if (liveChatStages.get(entry) === text) return;
     liveChatStages.set(entry, text);
-    if (p !== project()) return;
     const line = dom.chat.querySelector(`[data-chat-message="${CSS.escape(entry.id)}"] .activity-live`);
     if (!line) return;
     const follow = chatFollowsBottom();
@@ -1453,12 +1667,13 @@ function startChatActivity(p, target) {
   p.messages.push(entry);
   const refresh = () => {
     if (!containsGraph(p)) return;
-    if (p === project()) renderChat();
+    if ([...chatScopes(project())].some(({ graph }) => graph === p)) renderChat();
     persist();
   };
   refresh();
   return {
     id:entry.id,
+    stage:() => liveChatStages.get(entry),
     report(update) {
       if (entry.status !== 'running') return;
       if (update?.kind === 'status-end') {
@@ -1531,9 +1746,13 @@ function nodeChip(nodeId) {
 }
 
 function refreshAgentNumbers(graph) {
-  for (const [id, ordinal] of agentNumbers(graph)) {
-    const title = nodeChip(id)?.querySelector('.node-title');
-    if (title) title.textContent = `${nodeLabels.agent} ${ordinal}`;
+  const numbers = agentNumbers(graph);
+  for (const node of graph.nodes) {
+    const ordinal = numbers.get(node.id);
+    if (!ordinal) continue;
+    const title = nodeChip(node.id)?.querySelector('.node-title');
+    const label = nodeTitle(node, null, ordinal);
+    if (title && title.textContent !== label) title.textContent = label;
   }
   if (graph === project() && chatAgentFilters.has(graph)) renderChat();
 }
@@ -1571,6 +1790,22 @@ function selectListItem(node, index) {
   renderEdges();
 }
 
+function setFeedEntryUnderResizeHandle(entry) {
+  if (feedEntryUnderResizeHandle === entry) return;
+  feedEntryUnderResizeHandle?.classList.remove('result-under-resize-handle');
+  entry?.classList.add('result-under-resize-handle');
+  feedEntryUnderResizeHandle = entry;
+}
+
+function updateFeedConnectorHover({ target, clientX, clientY }) {
+  const handle = target.closest('.resize-handle');
+  const node = handle?.closest('.node');
+  const beneathHandle = node && document.elementsFromPoint(clientX, clientY).find(element =>
+    element.matches('.feed-grid .result-entry') && element.closest('.node') === node);
+  // The resize strip remains clickable while the underlying row keeps its hover affordance.
+  setFeedEntryUnderResizeHandle(beneathHandle || null);
+}
+
 function outputHandle(nodeId, item) {
   return item === null ? nodeChip(nodeId)?.parentElement.querySelector('.node-connect')
     : resultEntry(nodeId, item)?.querySelector('.result-connect');
@@ -1584,7 +1819,7 @@ function portWorld(nodeId, inputPort = null, item = null) {
   if (inputPort !== null) return chip.dataset.inputPort === inputPort ? worldPoint(bounds.left, y) : null;
   const arrow = outputHandle(nodeId, item);
   if (!arrow) return null;
-  if (item !== null) {
+  if (typeof item === 'number') {
     const entry = resultEntry(nodeId, item);
     const tile = entry.querySelector('.result-tile').getBoundingClientRect();
     const centerY = tile.top + tile.height / 2;
@@ -1604,19 +1839,67 @@ function curve(a, b) {
   return `${start} C ${a.x + bend} ${a.y}, ${b.x - bend} ${b.y}, ${b.x} ${b.y}`;
 }
 
+function workflowNodeGlows(node) {
+  return activeAgentRuns.has(node) || [...workflowVisuals].some(route =>
+    route.nodes.get(node)?.some(owner => route.pending.has(owner)));
+}
+
+function workflowWireGlows(edge, source) {
+  for (const route of workflowVisuals) {
+    if (route.wires.get(edge)?.some(owner => route.pending.has(owner))) return true;
+  }
+  return activeAgentRuns.has(source) && (edge.toPort === 'input' || [...workflowVisuals].every(route => !route.steps.has(source)));
+}
+
+function refreshWorkflowVisuals() {
+  const nodes = new Map(project().nodes.map(node => [node.id, node]));
+  for (const article of dom.nodes.children) {
+    article.classList.toggle('agent-working', workflowNodeGlows(nodes.get(article.dataset.node)));
+  }
+  renderEdges();
+}
+
+function showWorkflowRoute(steps, wires, parents = new Map()) {
+  const scheduled = new Set(steps.map(({ node }) => node));
+  const route = { steps:scheduled, pending:new Set(scheduled), nodes:new Map(), wires:new Map() };
+  const addNode = (node, owners) => {
+    if (!node) return;
+    const seen = route.nodes.get(node) || [];
+    route.nodes.set(node, [...new Set([...seen, ...owners])]);
+  };
+  for (const { graph, node } of steps) {
+    addNode(node, [node]);
+    for (let parent = parents.get(graph); parent; parent = parents.get(parent.canvas)) addNode(parent.host, [node]);
+  }
+  for (const { graph, edge, owners } of wires) {
+    route.wires.set(edge, [...owners]);
+    for (const node of graph.nodes) {
+      if (!scheduled.has(node) && (node.id === edge.from || node.id === edge.to)) addNode(node, owners);
+    }
+  }
+  workflowVisuals.add(route);
+  refreshWorkflowVisuals();
+  return {
+    settle(node) { if (route.pending.delete(node)) refreshWorkflowVisuals(); },
+    close() { if (workflowVisuals.delete(route)) refreshWorkflowVisuals(); }
+  };
+}
+
 function renderEdges() {
+  renderGroupFrames();
   const p = project();
   const nodes = new Map(p.nodes.map(node => [node.id, node]));
   const paths = p.edges.flatMap(edge => {
-    const a = portWorld(edge.from, null, edge.fromItem ?? null);
+    const selection = edgeOutputSelection(edge);
+    const a = portWorld(edge.from, null, selection);
     const b = portWorld(edge.to, edge.toPort);
     if (!a || !b) return [];
     const active = selectedNodes.has(edge.from) || selectedNodes.has(edge.to)
-      || (selectedList?.id === edge.from && selectedList.activeResult != null && selectedList.activeResult === edge.fromItem);
+      || (selectedList?.id === edge.from && selectedList.activeResult != null && selectedList.activeResult === selection);
     const source = nodes.get(edge.from);
-    const flowing = activeAgentRuns.has(source) || activeAgentRuns.has(nodes.get(edge.to));
+    const flowing = workflowWireGlows(edge, source);
     const wire = edge.toPort === 'data'
-      ? (edge.fromItem == null ? outputKind(source) : resultArtifact(source, edge.fromItem)?.kind) || 'result'
+      ? (selection === null ? outputKind(source) : inputArtifact(source, p, selection)?.kind) || 'result'
       : wireByPort[edge.toPort];
     const path = curve(a, b);
     return `<g class="wire-${wire}"><path class="edge-path ${active ? 'active' : ''}" d="${path}"/>
@@ -1638,8 +1921,6 @@ function setZoom(next, clientX, clientY) {
 
 function onCanvasWheel(event) {
   if (event.target.closest('.inspector-mini')) return;
-  const text = event.target.closest('.feed-text-full, .feed-text-content textarea');
-  if (!event.ctrlKey && !event.metaKey && text?.scrollHeight > text?.clientHeight) return;
   event.preventDefault();
   const { deltaMode, deltaY, deltaX } = event;
   if (event.ctrlKey) {
@@ -1647,11 +1928,20 @@ function onCanvasWheel(event) {
     return;
   }
   const horizontalOnly = event.shiftKey && !deltaX;
-  const unitX = deltaMode === 1 ? 16 : deltaMode === 2 ? dom.stage.clientWidth : 1;
-  const unitY = deltaMode === 1 ? 16 : deltaMode === 2 ? dom.stage.clientHeight : 1;
+  const textCard = event.metaKey ? null : event.target.closest('.node.prompt, .node.result-text, .node.note, .feed-text');
+  const text = textCard?.querySelector('.prompt-text, .text-result, .note-body, .feed-text-content:not([hidden]) > :is(.feed-text-full, textarea)');
+  const viewport = text || dom.stage;
+  const unitX = deltaMode === 1 ? 16 : deltaMode === 2 ? viewport.clientWidth : 1;
+  const unitY = deltaMode === 1 ? 16 : deltaMode === 2 ? viewport.clientHeight : 1;
+  const dx = (horizontalOnly ? deltaY : deltaX) * unitX;
+  const dy = horizontalOnly ? 0 : deltaY * unitY;
+  if (textCard) {
+    text?.scrollBy(dx, dy);
+    return;
+  }
   const view = project().view;
-  view.x -= (horizontalOnly ? deltaY : deltaX) * unitX;
-  if (!horizontalOnly) view.y -= deltaY * unitY;
+  view.x -= dx;
+  view.y -= dy;
   applyView();
   persist();
 }
@@ -1689,6 +1979,8 @@ function openMenu(items, clientX, clientY, anchor = null) {
   closeMenu();
   if (!items.length) return;
   const formLabel = anchor?.dataset.formChoice;
+  const runMenu = anchor?.hasAttribute('data-run-options');
+  const projectMenu = anchor?.id === 'newProjectButton';
   const menu = document.createElement('div'); menu.className = 'node-menu';
   if (anchor) {
     menu.classList.add('agent-choice-menu');
@@ -1697,16 +1989,16 @@ function openMenu(items, clientX, clientY, anchor = null) {
     const openCodeMenu = { model:'OpenCode models', agent:'OpenCode modes', variant:'OpenCode variants' }[anchor.dataset.opencodeSetting];
     const copilotMenu = copilotLabels[anchor.dataset.copilotSetting];
     const providerMenu = anchor.matches('[data-server-setting], [data-stream-setting], [data-claude-setting]') ? anchor.querySelector('.agent-setting-label')?.textContent : '';
-    menu.setAttribute('aria-label', formLabel || openCodeMenu || (copilotMenu ? `Copilot ${copilotMenu.toLowerCase()}` : '') || providerMenu || (anchor.hasAttribute('data-codex-model') ? 'Models'
+    menu.setAttribute('aria-label', (projectMenu ? 'Project actions' : '') || (runMenu ? 'Run options' : '') || formLabel || openCodeMenu || (copilotMenu ? `Copilot ${copilotMenu.toLowerCase()}` : '') || providerMenu || (anchor.hasAttribute('data-codex-model') ? 'Models'
       : anchor.hasAttribute('data-codex-approval') ? 'Permission modes' : 'Agents'));
-    if (anchor.closest('.node.agent')) {
+    if (anchor.closest('.node.agent') || runMenu) {
       menu.classList.add('canvas-agent-menu');
       menu.style.setProperty('--menu-zoom', project().view.zoom);
     }
   }
   menu.innerHTML = items.map((item, i) => item.divider ? '<div class="menu-divider"></div>'
     : `<button type="button" class="menu-item ${item.danger ? 'danger' : ''}" data-menu-index="${i}"
-      ${anchor ? `role="menuitemradio" aria-checked="${item.selected}" tabindex="-1"` : ''}><span class="menu-glyph">${icon(item.icon)}</span><span class="menu-label">${esc(item.label)}</span>${anchor && item.selected ? `<span class="menu-tick">${icon('check')}</span>` : ''}</button>`).join('');
+      ${projectMenu ? 'role="menuitem" tabindex="-1"' : anchor ? `role="menuitemradio" aria-checked="${item.selected}" tabindex="-1"` : ''}><span class="menu-glyph">${icon(item.icon)}</span><span class="menu-label">${chatScopeLabel(item.scope)}${esc(item.label)}</span>${anchor && item.selected ? `<span class="menu-tick">${icon('check')}</span>` : ''}</button>`).join('');
   (anchor?.closest('.modal') || document.body).append(menu);
   let selectedButton;
   if (anchor) {
@@ -1841,7 +2133,7 @@ function makeCanvasNode(type, values, point, p, imageWidth) {
   const { x, y, zoom } = p.view;
   const center = point || { x: (bounds.width / 2 - x) / zoom, y: (bounds.height / 2 - y) / zoom };
   const widths = { prompt: 360, note: NOTE_CARD_WIDTH, reference: imageWidth || IMAGE_CARD_WIDTH, agent: AGENT_CARD_WIDTH,
-    subspace: SUBSPACE_CARD_WIDTH, list: 326, audio: AUDIO_CARD_WIDTH, video: VIDEO_CARD_WIDTH };
+    subspace: SUBSPACE_CARD_WIDTH, list: TEXT_LIST_WIDTH, audio: AUDIO_CARD_WIDTH, video: VIDEO_CARD_WIDTH };
   const width = widths[type] || 246;
   const offset = p.nodes.filter(n => Math.abs(n.x + width / 2 - center.x) < 65 && Math.abs(n.y + 45 - center.y) < 65).length * 26;
   const left = Math.max((12 - x) / zoom, center.x - width / 2 + offset);
@@ -1920,30 +2212,49 @@ function showCanvasAddMenu(clientX, clientY) {
   showAddNodeMenu(anchor, worldPoint(clientX, clientY));
 }
 
+function outputSelectionFields(item) {
+  if (typeof item === 'string') return { fromGroup:item };
+  return item === null ? {} : { fromItem:item };
+}
+
 function showAgentConnectionMenu(p, source, clientX, clientY, item = null) {
-  if (!state.agents.length) {
-    toast('Add an agent in the sidebar.');
-    return;
-  }
   const artifact = inputArtifact(source, p, item) || { kind:outputKind(source) };
   const agents = state.agents.filter(agent => !agentInputProblem(agent.provider, artifact, serverEndpoints.get(agent.provider)));
-  if (!agents.length) { toast('No agent can receive this output.'); return; }
   const point = worldPoint(clientX, clientY);
-  openMenu(agents.map(agent => ({
+  const choices = agents.map(agent => ({
     icon: providerGlyph(agent),
     label: agent.name,
     action: () => {
       if (project() !== p || !p.nodes.includes(source)) return;
       const node = newNode('agent', point.x, point.y - NODE_CHIP_CENTER, agent.id);
-      insertNode(p, node, { from: source.id, toPort: 'data', ...(item === null ? {} : { fromItem:item }) });
+      insertNode(p, node, { from: source.id, toPort: 'data', ...outputSelectionFields(item) });
     }
-  })), clientX, clientY);
+  }));
+  if (item === null && ['agent','subspace'].includes(source.type)) {
+    if (choices.length) choices.push({ divider:true });
+    choices.push({ icon:'node-output', label:'Output', action:() => {
+      if (project() !== p || !p.nodes.includes(source)) return;
+      const output = newNode('result', point.x, point.y - NODE_CHIP_CENTER);
+      output.explicitOutput = true;
+      insertNode(p, output, { from:source.id, toPort:'input' });
+    } });
+  }
+  if (!choices.length) {
+    toast(state.agents.length ? 'No agent can receive this output.' : 'Add an agent in the sidebar.');
+    return;
+  }
+  openMenu(choices, clientX, clientY);
   contextMenu.querySelector('.menu-item')?.focus({ preventScroll: true });
 }
 
 function removeNodes(ids) {
   const p = project();
-  const targets = p.nodes.filter(node => ids.has(node.id) && !['input','output'].includes(node.type) && !activeAgentRuns.has(node));
+  const expanded = groupSelection(p, ids);
+  const targets = p.nodes.filter(node => expanded.has(node.id) && !['input','output'].includes(node.type));
+  if (targets.some(node => activeAgentRuns.has(node) || queuedWorkflowNodes.has(node) || resultRequests.has(node))) {
+    toast('Stop the active run before deleting its nodes.');
+    return;
+  }
   if (!targets.length) return;
   const spaces = targets.filter(node => node.space);
   if (spaces.length) {
@@ -1961,6 +2272,9 @@ function removeCanvasNodes(p, targets, undo = true) {
   const wasOpen = p === project();
   const removingActiveSpace = targets.some(node => node.space && [...graphTree(node.space)].some(graph => graph.id === state.activeSubspaceId));
   const removed = new Set(targets.map(node => node.id));
+  for (const source of targets) {
+    for (const output of linkedResultNodes(p, source)) if (output.internalOutput) removed.add(output.id);
+  }
   const attached = edge => removed.has(edge.from) || removed.has(edge.to);
   const removedNodes = indexedItems(p.nodes, node => removed.has(node.id));
   const removedEdges = indexedItems(p.edges, attached);
@@ -2031,7 +2345,8 @@ function showInspector() {
   });
 }
 
-function inputLabel(node, graph, artifact) {
+function inputLabel(node, graph, artifact, selection = null) {
+  if (typeof selection === 'string') return `${nodeLabels[selection]} List`;
   const displayArtifact = node.type === 'result' || node.type === 'list' ? resultArtifact(node) : artifact;
   return nodeTitle(node, displayArtifact, node.type === 'agent' ? agentNumbers(graph).get(node.id) : undefined);
 }
@@ -2098,23 +2413,98 @@ function beginNodeRename(chip, point) {
   renderEdges();
 }
 function openNodeMenu(id, anchor) {
-  const node = project().nodes.find(item => item.id === id);
+  const graph = project();
+  const node = graph.nodes.find(item => item.id === id);
   if (!node || ['input','output'].includes(node.type)) return;
-  selectNode(id);
   const r = anchor.getBoundingClientRect();
+  if (selectedNodes.has(id) && selectedNodes.size > 1) {
+    const ids = new Set(selectedNodes);
+    openMenu([
+      { icon:'node-group', label:'Group', action:() => createCanvasGroup(graph, ids) },
+      { divider:true },
+      { icon:'trash', label:'Delete', danger:true, action:() => removeNodes(ids) }
+    ], r.left, r.bottom + 4);
+    contextMenu.querySelector('.menu-item').focus({ preventScroll:true });
+    return;
+  }
+  selectNode(id);
   if (node.type === 'comment' || node.type === 'note') {
     const label = node.type;
     openMenu([
       { icon:'message', label:`Edit ${label}`, action:() => beginNodeRename(nodeChip(id)) },
+      ...ungroupMenuItem(graph, node),
       { icon:'trash', label:`Delete ${label}`, danger:true, action:() => removeNode(id) }
     ], r.left, r.bottom + 4);
     return;
   }
   openMenu([
     { icon:'settings',label:'Node settings',action:()=>{selectNode(id);showInspector();} },
+    ...ungroupMenuItem(graph, node),
     { divider:true },
     { icon:'trash',label:node.space ? 'Remove Subspace' : 'Delete node',danger:true,action:()=>removeNode(id) }
   ], r.left, r.bottom + 4);
+}
+
+function ungroupMenuItem(graph, node) {
+  const group = isCanvasGroup(node) ? node : graph.nodes.find(item => item.id === node.groupId && isCanvasGroup(item));
+  return group && (!group.explicitOutput || groupMembers(graph, group.id).length)
+    ? [{ icon:'node-group', label:'Ungroup', action:() => ungroupCanvasGroup(graph, group) }] : [];
+}
+
+function ungroupCanvasGroup(graph, group) {
+  if (graph !== project() || !graph.nodes.includes(group)) return;
+  const members = groupMembers(graph, group.id);
+  const restore = members.map(member => captureFields(member, ['groupId','outputMemberKind']));
+  for (const member of members) {
+    if (group.groupId) member.groupId = group.groupId;
+    else delete member.groupId;
+    delete member.outputMemberKind;
+  }
+  const removed = group.explicitOutput ? [] : indexedItems(graph.nodes, node => node === group);
+  const attached = edge => edge.from === group.id || edge.to === group.id;
+  const groupEdges = removed.length ? indexedItems(graph.edges, attached) : [];
+  if (removed.length) {
+    graph.nodes = graph.nodes.filter(node => node !== group);
+    graph.edges = graph.edges.filter(edge => !attached(edge));
+  }
+  rememberUndo(graph, () => {
+    restoreIndexed(graph.nodes, removed);
+    restoreIndexed(graph.edges, groupEdges);
+    restore.forEach(apply => apply());
+  });
+  setSelected(members.map(member => member.id), true);
+  renderCanvas({ keepCollisionPositions:true });
+  persist();
+  dom.stage.focus({ preventScroll:true });
+}
+
+function createCanvasGroup(graph, ids) {
+  if (graph !== project()) return;
+  const selected = graph.nodes.filter(node => ids.has(node.id) && !node.internalOutput && !['input','output'].includes(node.type));
+  const included = new Set();
+  for (const node of selected.filter(isCanvasGroup)) {
+    for (const id of groupSelection(graph, [node.id])) if (id !== node.id) included.add(id);
+  }
+  const members = selected.filter(node => !included.has(node.id));
+  if (members.length < 2) return;
+  const group = newNode('group', Math.min(...members.map(node => node.x)),
+    Math.min(...members.map(node => node.y)) - NODE_CHIP_CENTER * 2 - 28);
+  if (members[0].groupId && members.every(node => node.groupId === members[0].groupId)) group.groupId = members[0].groupId;
+  const restore = members.map(node => captureFields(node, ['groupId','outputMemberKind']));
+  for (const node of members) {
+    node.groupId = group.id;
+    delete node.outputMemberKind;
+  }
+  graph.nodes.push(group);
+  rememberUndo(graph, () => {
+    graph.nodes = graph.nodes.filter(node => node !== group);
+    graph.edges = graph.edges.filter(edge => edge.from !== group.id && edge.to !== group.id);
+    restore.forEach(apply => apply());
+  });
+  selectNode(group.id);
+  renderCanvas({ keepCollisionPositions:true });
+  persist();
+  dom.stage.focus({ preventScroll:true });
 }
 
 function openListItemMenu(nodeId, index, anchor) {
@@ -2130,8 +2520,84 @@ function openListItemMenu(nodeId, index, anchor) {
 }
 
 function modal(content) { closeMenu(); dom.modal.innerHTML = content; dom.modal.classList.remove('hidden'); dom.modal.querySelector('[autofocus]')?.focus(); }
+
+let desktopUpdate;
+function renderUpdateStatus(status) {
+  desktopUpdate = status;
+  $('#appUpdateButton').classList.toggle('hidden', status?.phase !== 'ready');
+  $('#appUpdateLabel').textContent = status?.scheduled ? 'Update scheduled' : 'Update ready';
+  if ($('#appUpdateDialog')) openUpdateDialog();
+}
+
+function openUpdateDialog() {
+  const { phase, current, version, scheduled } = desktopUpdate;
+  const ready = phase === 'ready';
+  const checking = phase === 'checking' || phase === 'downloading';
+  const title = ready ? `appsis ${version} is ready` : 'appsis updates';
+  const detail = ready
+    ? scheduled ? 'The update will install the next time you open appsis.' : 'Restart now or install the next time you open appsis.'
+    : ({ checking:'Checking GitHub Releases…', downloading:'Downloading the installer…',
+      current:`You’re up to date with appsis ${current}.`, error:'Could not check for updates. Try again.' })[phase] || `Installed version ${current}`;
+  modal(`<div id="appUpdateDialog" class="modal app-update-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header"><h2 id="modalTitle">${esc(title)}</h2>
+      <button class="icon-button" type="button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <img class="app-update-star${ready || checking ? ' app-update-star-moving' : ''}" src="./assets/icons/appsis.png" alt="" width="90" height="90">
+    <p class="modal-description" role="status">${esc(detail)}</p>
+    <div class="modal-actions">${ready
+      ? `<button class="secondary-button" type="button" id="scheduleAppUpdate" ${scheduled ? 'disabled' : ''}>On next launch</button>
+         <button class="primary-button" type="button" id="applyAppUpdate">Restart and update</button>`
+      : `<button class="primary-button" type="button" id="checkAppUpdate" ${checking ? 'disabled' : ''}>Check for updates</button>`}</div>
+  </div>`);
+  $('#checkAppUpdate')?.addEventListener('click', () => void window.desktop.checkUpdates().catch(() => toast('Could not check for updates.')));
+  $('#scheduleAppUpdate')?.addEventListener('click', async () => {
+    if (!await window.desktop.scheduleUpdate().catch(() => false)) toast('Could not schedule the update.');
+    else closeModal();
+  });
+  $('#applyAppUpdate')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const result = await window.desktop.applyUpdate().catch(() => 'error');
+    if (result === 'ok') return;
+    button.disabled = false;
+    toast(result === 'busy' ? 'Wait for active runs to finish.' :
+      result === 'unsaved' ? 'Save your workspace before updating.' : 'Could not start the update.');
+  });
+}
+
+function openTextDocument(button) {
+  const graph = project();
+  const node = graph.nodes.find(item => item.id === button.closest('.node')?.dataset.node);
+  if (!node) return;
+  const index = button.closest('[data-result-item]')?.dataset.resultItem;
+  const item = index === undefined ? null : Number(index);
+  const lookup = () => item === null ? node.artifact : resultItems(node)[item];
+  const artifact = node.type === 'prompt' ? null : resultArtifact(node, item);
+  if (node.type !== 'prompt' && artifact?.kind !== 'text') return;
+  const original = lookup();
+  const source = node.type === 'prompt' ? node : original?.editable ? original : null;
+  const key = node.type === 'prompt' ? 'body' : 'text';
+  const title = item === null ? nodeTitle(node, artifact) : `Text ${item + 1}`;
+  modal(`<div id="textDocument" class="modal text-document-modal" role="dialog" aria-modal="true" aria-labelledby="textDocumentTitle"
+      data-source-node="${esc(node.id)}" data-source-item="${index ?? ''}">
+      <div class="modal-header"><h2 id="textDocumentTitle">${esc(title)}</h2>
+        <button type="button" class="icon-button" data-close-modal aria-label="Close full text">${icon('close')}</button></div>
+      <textarea class="text-document-body" aria-label="Full text" ${source ? 'placeholder="Text…"' : 'readonly'} spellcheck="false" autofocus></textarea>
+    </div>`);
+  const panel = $('#textDocument');
+  const field = panel.querySelector('textarea');
+  field.value = (source?.[key] ?? artifact?.text) || '';
+  if (source) field.addEventListener('input', () => {
+    if (!graph.nodes.includes(node) || (source !== node && lookup() !== source) || source[key] === field.value) return;
+    rememberUndo(graph, captureFields(source, [key]), field);
+    source[key] = field.value;
+    panel.dataset.edited = 'true';
+    persist();
+  });
+}
+
 function closeModal() {
-  closeMenu(); stopDictation(); clearInterval(voiceInterval); voiceInterval = null;
+  closeMenu();
+  const documentPanel = $('#textDocument');
   const setup = $('#codexSetupModal');
   if (setup?.dataset.status === 'signing-in') void window.desktop.cancelCodexSignIn().catch(() => {});
   if ($('#copilotSetupModal')?.dataset.status === 'signing-in') void window.desktop.cancelCopilotSignIn().catch(() => {});
@@ -2139,15 +2605,21 @@ function closeModal() {
     state.codexSetup = 'later'; persist();
   }
   dom.modal.classList.add('hidden'); dom.modal.innerHTML = '';
+  if (documentPanel) {
+    if (documentPanel.dataset.edited) renderCanvas();
+    const { sourceNode, sourceItem } = documentPanel.dataset;
+    const origin = sourceItem === '' ? nodeChip(sourceNode)?.closest('.node') : resultEntry(sourceNode, Number(sourceItem));
+    origin?.querySelector('[data-open-text]')?.focus({ preventScroll:true });
+  }
 }
 
 function confirmStorageRemoval(label, keys, remove) {
   modal(`<div class="modal storage-removal-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-header"><h2 id="modalTitle">Remove ${esc(label)}?</h2></div>
-    <p class="modal-description">Choose whether to keep the local files. The Recycle Bin option applies to folders created by Apsis.</p>
+    <p class="modal-description">Choose whether to keep the local files. The Recycle Bin option applies to folders created by appsis.</p>
     <div class="modal-actions remove-storage-actions">
       <button type="button" class="secondary-button" data-close-modal autofocus>Cancel</button>
-      <button type="button" class="secondary-button" id="removeFromApsis">Remove from Apsis</button>
+      <button type="button" class="secondary-button" id="removeFromApsis">Remove from appsis</button>
       <button type="button" class="danger-button" id="removeAndRecycle" ${window.desktop?.trashFolders ? '' : 'disabled'}>Remove and move files to Recycle Bin</button>
     </div></div>`);
   const panel = dom.modal.querySelector('.modal');
@@ -2251,6 +2723,134 @@ function openNewProject() {
     closeModal();
     selectProject(p.id);
   });
+}
+
+function openProjectActions(anchor) {
+  if (contextMenuAnchor === anchor) { closeMenu(true); return; }
+  openMenu([
+    { icon:'plus', label:'Create new project', action:openNewProject },
+    { icon:'file', label:'Import from config…', action:() => void importSharedProject() }
+  ], 0, 0, anchor);
+}
+
+function openShareProject() {
+  if (!window.desktop?.shareProject) { toast('Open the desktop app to share a project.'); return; }
+  const project = rootProject();
+  modal(`<div class="modal project-share-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header"><h2 id="modalTitle">Share project</h2>
+      <button type="button" class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div>
+    <form id="projectShareForm">
+      <p class="share-project-name">${esc(project.name)}</p>
+      <fieldset class="share-options" aria-label="Export type">
+        <label><input type="radio" name="shareMode" value="full" checked autofocus>
+          <span class="share-option-glyph">${icon('folder-outline')}</span><span><strong>Project with files</strong>
+          <span class="share-option-copy">ZIP with the project config, text, images and attached files.</span></span></label>
+        <label><input type="radio" name="shareMode" value="workspace">
+          <span class="share-option-glyph">${icon('workflow')}</span><span><strong>Workspace only</strong>
+          <span class="share-option-copy">Config with nodes, connections and settings. Content fields are empty.</span></span></label>
+      </fieldset>
+      <details class="share-inventory" data-share-inventory hidden>
+        <summary data-share-summary></summary><div data-share-files></div>
+      </details>
+      <p class="form-hint" data-share-status aria-live="polite" hidden></p>
+      <div class="modal-actions"><button class="secondary-button" type="button" data-close-modal>Cancel</button>
+        <button class="header-button primary" type="submit">Save ZIP…</button></div>
+    </form></div>`);
+  const form = $('#projectShareForm');
+  const submit = form.querySelector('[type=submit]');
+  const status = form.querySelector('[data-share-status]');
+  const inventory = form.querySelector('[data-share-inventory]');
+  const mode = () => form.elements.shareMode.value;
+  const capture = () => serializeWorkspace({ project, agents:state.agents }).then(({ serialized }) => serialized);
+  let archiveSnapshot;
+  let archiveError;
+  let archiveReady = !window.desktop.previewProjectShare;
+  function refreshMode() {
+    const full = mode() === 'full';
+    submit.textContent = full ? 'Save ZIP…' : 'Save config…';
+    submit.disabled = full && (!archiveReady || Boolean(archiveError));
+    inventory.hidden = !full || !inventory.querySelector('summary').textContent;
+    status.hidden = !full || (archiveReady && !archiveError);
+    status.textContent = archiveError || 'Reading archive contents…';
+  }
+  if (!archiveReady) {
+    archiveSnapshot = capture();
+    void archiveSnapshot.then(snapshot => window.desktop.previewProjectShare(snapshot)).then(report => {
+      if (report?.error) archiveError = report.error;
+      else if (report) {
+        inventory.querySelector('summary').textContent = `${report.count} attached files${report.skipped.length ? ` · ${report.skipped.length} private entries excluded` : ''}`;
+        const entries = report.files.slice(0, 100).map(name => `<li>${esc(name)}</li>`);
+        inventory.querySelector('[data-share-files]').innerHTML = `${entries.length ? `<ul>${entries.join('')}</ul>` : ''}
+          ${report.count > entries.length ? `<p>Showing the first ${entries.length} files.</p>` : ''}
+          ${report.skipped.length ? `<p>Excluded: ${report.skipped.slice(0, 20).map(esc).join(', ')}</p>` : ''}`;
+      } else archiveError = 'Could not read the archive contents.';
+    }).catch(() => { archiveError = 'Could not read the archive contents.'; }).finally(() => {
+      archiveReady = true;
+      if (form.isConnected) refreshMode();
+    });
+  }
+  refreshMode();
+  form.addEventListener('change', refreshMode);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    status.hidden = false;
+    status.textContent = 'Preparing export…';
+    try {
+      const format = mode();
+      const snapshot = await (format === 'full' && archiveSnapshot ? archiveSnapshot : capture());
+      const shared = await window.desktop.shareProject(snapshot, format);
+      if (!form.isConnected) return;
+      if (shared?.error) { status.textContent = shared.error; return; }
+      if (shared?.name) {
+        closeModal();
+        toast(`Saved ${shared.name}.`);
+      } else status.hidden = true;
+    } catch { status.textContent = 'Could not save this project.'; }
+    finally { submit.disabled = false; }
+  });
+}
+
+let importingProject = false;
+async function importSharedProject(path, folderId = null) {
+  if (!window.desktop?.importProject) { toast('Open the desktop app to import a project.'); return; }
+  if (importingProject) return;
+  importingProject = true;
+  try {
+    const imported = await window.desktop.importProject(path);
+    if (!imported) return;
+    if (imported.error) { toast(imported.error); return; }
+    const { project, agents } = imported;
+    const localAgents = [...state.agents];
+    const agentIds = new Map();
+    for (const definition of agents) {
+      let agent = localAgents.find(item => item.provider === definition.provider && item.name === definition.name)
+        || localAgents.find(item => item.provider === definition.provider && item.id === definition.id);
+      if (!agent) {
+        agent = { id:uid('agent'), name:definition.name, provider:definition.provider, connection:'unconfigured' };
+        localAgents.push(agent);
+      }
+      agentIds.set(definition.id, agent.id);
+    }
+    for (const graph of graphTree(project)) {
+      for (const node of graph.nodes) {
+        if (node.type === 'agent') node.agentId = agentIds.get(node.agentId) || '';
+      }
+    }
+    const projects = [...state.projects, project];
+    const { serialized } = await serializeWorkspace({ ...state, projects, agents:localAgents });
+    if (serialized.length > MAX_WORKSPACE_LENGTH) {
+      toast('This project would exceed the workspace storage limit.');
+      return;
+    }
+    state.agents = localAgents;
+    state.projects.push(project);
+    moveProjectToFolder(project, folderId);
+    selectProject(project.id);
+    toast(`Imported ${project.name}.`);
+  } catch { toast('Could not import this project.'); }
+  finally { importingProject = false; }
 }
 
 function openNewProjectFolder() {
@@ -2463,17 +3063,17 @@ function openCliSetup(provider, back) {
   const dismiss = back ? 'data-back-to-agents' : 'data-close-modal';
   const descriptions = {
     checking:`Checking this computer for ${provider}…`,
-    ready:`Apsis found ${provider}. Agent runs and chat use the model and account configured in its CLI.`,
+    ready:`appsis found ${provider}. Agent runs use the model and account configured in its CLI.`,
     missing:`Install ${provider} for Windows or locate its command-line executable.`,
-    unavailable:`Apsis could not start ${provider}. Check the installation or locate another CLI.`,
+    unavailable:`appsis could not start ${provider}. Check the installation or locate another CLI.`,
     'signing-in':'Finish signing in to GitHub in your browser.',
     'checking-account':'Checking whether Antigravity is signed in…',
-    'sign-in':'Antigravity is installed. Sign in with your Google account to use it in Apsis.',
+    'sign-in':'Antigravity is installed. Sign in with your Google account to use it in appsis.',
     'opening-sign-in':'Opening the Antigravity terminal…',
     'sign-in-open':'The Antigravity terminal is open. Follow the steps below to finish signing in.',
     'signed-in':'Antigravity is signed in. You can choose a model and run a node to check model access.',
     'region-unavailable':'Google reports that Antigravity is unavailable for this account in its current region.',
-    'account-unavailable':'Apsis could not verify your Antigravity account. You can open the terminal or check again.'
+    'account-unavailable':'appsis could not verify your Antigravity account. You can open the terminal or check again.'
   };
   function render(status, hint) {
     if (!panel.isConnected) return;
@@ -2532,7 +3132,7 @@ function openCliSetup(provider, back) {
       render('opening-sign-in');
       const opened = await window.desktop.openAntigravitySignIn().catch(() => false);
       if (opened) render('sign-in-open');
-      else render('account-unavailable', 'Apsis could not open the Antigravity terminal. Try again.');
+      else render('account-unavailable', 'appsis could not open the Antigravity terminal. Try again.');
     }
     if (action === 'check-account') await checkAccount();
     if (action === 'guide') await window.desktop[cli.guide]('providers').catch(() => toast(`Could not open the ${provider} guide.`));
@@ -2566,11 +3166,11 @@ function reportAgentError(error, graph) {
 
 const codexSetupViews = {
   checking: { text:'Checking this computer for Codex…' },
-  ready: { text:'Apsis found Codex and can use the account already signed in on this computer.', primary:'Connect Codex', action:'connect' },
-  'sign-in': { text:'Apsis found Codex. Sign in through your browser to connect your account.', primary:'Sign in to Codex', action:'sign-in' },
-  'signing-in': { text:'Finish signing in to Codex in your browser. Apsis will connect when you return.' },
-  missing: { text:'Install Codex CLI for Windows or point Apsis to your existing Codex executable.', primary:'Install Codex CLI', action:'install', locate:true, retry:true },
-  unavailable: { text:'Apsis could not check the Codex connection. Try again or locate another Codex executable.', primary:'Check again', action:'retry', locate:true }
+  ready: { text:'appsis found Codex and can use the account already signed in on this computer.', primary:'Connect Codex', action:'connect' },
+  'sign-in': { text:'appsis found Codex. Sign in through your browser to connect your account.', primary:'Sign in to Codex', action:'sign-in' },
+  'signing-in': { text:'Finish signing in to Codex in your browser. appsis will connect when you return.' },
+  missing: { text:'Install Codex CLI for Windows or point appsis to your existing Codex executable.', primary:'Install Codex CLI', action:'install', locate:true, retry:true },
+  unavailable: { text:'appsis could not check the Codex connection. Try again or locate another Codex executable.', primary:'Check again', action:'retry', locate:true }
 };
 
 function connectCodex() {
@@ -2655,7 +3255,7 @@ function openAgentWelcome(discovery) {
     const agents = installed.length ? installed : [detected[0]];
     panel.dataset.status = 'ready';
     panel.querySelector('[data-welcome-description]').textContent = installed.length
-      ? 'Apsis found these agent tools on this computer. Choose an agent to connect or finish its setup.'
+      ? 'appsis found these agent tools on this computer. Choose an agent to connect or finish its setup.'
       : 'Get started by setting up Codex. You can add more agents from the sidebar.';
     const back = () => openAgentWelcome(discovery);
     function renderRows() {
@@ -2687,24 +3287,39 @@ function openAgentWelcome(discovery) {
   });
 }
 
-function reserveResult(p, node) {
+function linkedResultNodes(p, node) {
   const ids = new Set(p.edges.filter(edge => edge.from === node.id && edge.toPort === 'input').map(edge => edge.to));
-  const existing = p.nodes.filter(item => item.type === 'result' && ids.has(item.id));
-  let result = existing.filter(item => item.status !== 'running').at(-1);
+  return p.nodes.filter(item => item.type === 'result' && ids.has(item.id));
+}
+
+function attachResultNode(p, source, x, y) {
+  const result = newNode('result', x, y);
+  p.nodes.push(result);
+  p.edges.push({ id:uid('edge'), from:source.id, to:result.id, toPort:'input' });
+  return result;
+}
+
+function reserveResult(p, node) {
+  const existing = linkedResultNodes(p, node);
+  const explicit = existing.filter(item => item.explicitOutput && item.status !== 'running');
+  const hasRecipient = p.edges.some(edge => edge.from === node.id
+    && edge.toPort !== 'input' && p.nodes.some(target => target.id === edge.to));
+  const hidden = hasRecipient && !explicit.length;
+  const candidates = explicit.length ? explicit : existing.filter(item => Boolean(item.internalOutput) === hidden
+    && item.status !== 'running');
+  let result = candidates.at(-1);
   if (result && !result.resultGridWidth && resultArtifact(result) && p === project()) {
     result.resultGridWidth = result.imageGridWidth || dom.nodes.querySelector(`[data-node="${CSS.escape(result.id)}"]`)?.offsetWidth;
   }
   if (!result) {
     const y = node.y;
     const width = node.width || (node.type === 'subspace' ? SUBSPACE_CARD_WIDTH : AGENT_CARD_WIDTH);
-    const x = Math.max(node.x + width + 136, ...existing.map(item => {
+    const x = Math.max(node.x + width + 136, ...existing.filter(item => !item.internalOutput).map(item => {
       const element = dom.nodes.querySelector(`[data-node="${CSS.escape(item.id)}"]`);
       return item.x + (element?.offsetWidth || item.width || 326) + 108;
     }));
-    result = newNode('result', x, y);
-    result.y = y;
-    p.nodes.push(result);
-    p.edges.push({ id:uid('edge'), from:node.id, to:result.id, toPort:'input' });
+    result = attachResultNode(p, node, x, y);
+    if (hidden) result.internalOutput = true;
   }
   result.status = 'running';
   result.startedAt = Date.now();
@@ -2725,20 +3340,50 @@ async function stopResult(id) {
   if (!request || request.stopping) return;
   request.stopping = true;
   renderCanvas();
-  if (!request.step) return;
-  try { await backend.cancel(request.step); }
-  catch { toast('Could not interrupt the current iteration.'); }
+  const steps = [...request.steps];
+  if (!steps.length) return;
+  let timeout;
+  const waitForRemote = steps.some(step => step.provider === 'Hermes Agent');
+  const expired = new Promise(resolve => { timeout = setTimeout(() => resolve(false), waitForRemote ? 36_000 : 5000); });
+  const acknowledgments = await Promise.allSettled(steps.map(async step => {
+    const accepted = await Promise.race([backend.cancel(step.id), expired]);
+    if (accepted === 'disconnected') {
+      request.stopNotice = 'Disconnected from OpenClaw. The server may still be running the task.';
+    } else if (accepted === 'unconfirmed') {
+      request.stopNotice = 'Could not confirm Hermes stopped. Check its running jobs.';
+    }
+    if (accepted) step.interrupt();
+    return accepted;
+  }));
+  clearTimeout(timeout);
+  if (request.stopNotice && !resultRequests.has(result) && result.status === 'stopped') {
+    result.status = 'failed';
+    result.error = request.stopNotice;
+    request.activity.finish('failed', request.stopNotice);
+    if (project().nodes.includes(result)) renderCanvas();
+  }
+  const unconfirmed = steps.some((step, index) => !acknowledgments[index].value && request.steps.has(step));
+  if (!unconfirmed || resultRequests.get(result) !== request) return;
+  request.stopping = false;
+  if (project().nodes.includes(result)) renderCanvas();
+  toast('Could not confirm Stop. Try again.');
 }
 
-function storeRunResult(graph, output, artifact) {
-  const prior = resultArtifact(output);
-  const variants = resultItems(output);
+function storeRunResult(graph, output, artifact, replace = false) {
+  const prior = replace ? null : output.artifact || resultArtifact(output);
+  const variants = replace ? [] : resultItems(output);
+  if (replace) {
+    delete output.results;
+    delete output.activeResult;
+    graph.edges = graph.edges.filter(edge => edge.from !== output.id || edge.fromItem == null);
+  }
   const before = variants.length ? variants : prior ? splitResult(prior) : [];
   const incoming = splitResult(artifact);
   const feed = isFeedList([...before, ...incoming]);
   const positions = feed && graph === project() ? feedPositions(output) : [];
   const combined = feed ? [...incoming, ...before] : [...before, ...incoming];
-  if (combined.length > 1) {
+  const hasListConnection = output.explicitOutput && graph.edges.some(edge => edge.from === output.id && edge.fromGroup != null);
+  if (combined.length > 1 || (combined.length === 1 && hasListConnection)) {
     if (feed && variants.length) shiftListItemEdges(graph, output, 0, incoming.length);
     output.results = combined;
     delete output.artifact;
@@ -2753,11 +3398,187 @@ function storeRunResult(graph, output, artifact) {
   return feed && combined.length > 1 ? { positions, count:incoming.length } : null;
 }
 
-function inputsForCombination(inputs, combination) {
+function groupOutputItems(items) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.kind)) groups.set(item.kind, []);
+    groups.get(item.kind).push(item);
+  }
+  return groups;
+}
+
+function splitSavedOutputs(graph) {
+  if (preparedOutputs.has(graph)) return false;
+  preparedOutputs.add(graph);
+  let changed = false;
+  for (const source of graph.nodes.filter(node => ['agent','subspace'].includes(node.type))) {
+    for (const output of linkedResultNodes(graph, source)) {
+      if (output.internalOutput || output.explicitOutput) continue;
+      const items = resultItems(output);
+      const groups = groupOutputItems(items);
+      if (groups.size < 2) continue;
+      changed = true;
+      const destinations = new Map();
+      for (const [kind, group] of groups) {
+        const result = destinations.size ? attachResultNode(graph, source, output.x, output.y) : output;
+        result.outputArtifactKind = kind;
+        if (result !== output) result.status = 'complete';
+        delete result.artifact;
+        delete result.results;
+        delete result.activeResult;
+        const wiredItem = graph.edges.some(edge => edge.from === output.id && items[edge.fromItem]?.kind === kind);
+        if (group.length > 1 || wiredItem) result.results = group;
+        else result.artifact = group[0];
+        destinations.set(kind, { result, group });
+      }
+      graph.edges = graph.edges.flatMap(edge => {
+        if (edge.from !== output.id) return [edge];
+        if (edge.fromItem == null) {
+          const duplicate = graph.edges.some(other => other.from === source.id && other.to === edge.to
+            && other.toPort === edge.toPort && other.fromItem == null);
+          return duplicate ? [] : [{ ...edge, from:source.id }];
+        }
+        const item = items[edge.fromItem];
+        if (!item) return [edge];
+        const { result, group } = destinations.get(item.kind);
+        return [{ ...edge, from:result.id, fromItem:group.indexOf(item) }];
+      });
+    }
+  }
+  return changed;
+}
+
+function outputBatch(artifact) {
+  const groups = groupOutputItems(splitResult(artifact));
+  return new Map([...groups].map(([kind, items]) => [kind, items.length > 1 ? { kind:'list', items } : items[0]]));
+}
+
+function storeWorkflowOutput(graph, source, progress, artifact, append) {
+  if (progress.internalOutput) {
+    progress.artifact = append
+      ? { kind:'list', items:[...splitResult(progress.artifact), ...splitResult(artifact)] } : artifact;
+    delete progress.results;
+    storeExplicitOutputs(graph, source, artifact, { append });
+    return { ids:[progress.id] };
+  }
+  if (progress.explicitOutput) {
+    return { ids:[progress.id], entrance:storeExplicitOutputs(graph, source, artifact, { active:progress, append }) };
+  }
+  const results = linkedResultNodes(graph, source).filter(result => !result.internalOutput && !result.explicitOutput);
+  const batch = outputBatch(artifact);
+  if (!batch.size) return { ids:[progress.id], entrance:storeRunResult(graph, progress, artifact) };
+  const untyped = results.find(result => !result.outputArtifactKind && !resultArtifact(result));
+  const ids = [];
+  let entrance;
+  for (const [kind, data] of batch) {
+    const sameType = results.find(result => result.outputArtifactKind === kind
+      || (!result.outputArtifactKind && resultArtifact(result)?.kind === kind)
+      || (!result.outputArtifactKind && resultItems(result).length && resultItems(result).every(item => item.kind === kind)));
+    const result = sameType || (untyped && !untyped.outputArtifactKind ? untyped
+      : attachResultNode(graph, source, progress.x, progress.y));
+    result.outputArtifactKind = kind;
+    const inserted = storeRunResult(graph, result, data);
+    if (result === progress) entrance = inserted;
+    else result.status = 'complete';
+    ids.push(result.id);
+  }
+  storeExplicitOutputs(graph, source, artifact, { append });
+  return { ids, entrance };
+}
+
+function storeExplicitOutputs(graph, source, artifact, { active = null, append = false } = {}) {
+  let entrance;
+  for (const output of linkedResultNodes(graph, source).filter(node => node.explicitOutput)) {
+    const inserted = storeRunResult(graph, output, artifact, !append);
+    syncOutputMembers(graph, output, !append);
+    if (output === active) entrance = inserted;
+    else output.status = 'complete';
+  }
+  return entrance;
+}
+
+function migrateOutputGroups(graph) {
+  const pending = graph.nodes.filter(node => node.explicitOutput && !node.outputMembersReady);
+  for (const output of pending) syncOutputMembers(graph, output);
+  return pending.length > 0;
+}
+
+function syncOutputMembers(graph, output, replace = false) {
+  const artifact = resultArtifact(output);
+  const items = artifact ? splitResult(artifact) : [];
+  const groups = groupOutputItems(items);
+  const byKind = new Map(groupMembers(graph, output.id)
+    .filter(member => member.outputMemberKind).map(member => [member.outputMemberKind, member]));
+  const oldItems = new Map();
+  if (replace) {
+    const ids = new Set([...byKind.values()].map(node => node.id));
+    graph.edges = graph.edges.filter(edge => !ids.has(edge.from) || edge.fromItem == null);
+  }
+  for (const edge of graph.edges) {
+    if (edge.from === output.id && edge.fromGroup && !groups.has(edge.fromGroup)) groups.set(edge.fromGroup, []);
+    const member = graph.nodes.find(node => node.id === edge.from && node.groupId === output.id && node.outputMemberKind);
+    if (member && edge.fromItem == null && !groups.has(member.outputMemberKind)) groups.set(member.outputMemberKind, []);
+  }
+  const cards = new Map();
+  for (const [kind, entries] of groups) {
+    const existing = byKind.get(kind);
+    if (existing) oldItems.set(existing.id, resultItems(existing).slice());
+    const needsItemPorts = graph.edges.some(edge => edge.from === output.id && items[edge.fromItem]?.kind === kind
+      || existing && edge.from === existing.id && edge.fromItem != null);
+    const point = { x:existing?.x ?? output.x + 390 * cards.size, y:existing?.y ?? output.y + NODE_CHIP_CENTER * 2 + 28 };
+    const card = entries.length === 1 && !needsItemPorts ? nodeForListItem(entries[0], point) : newNode('list', point.x, point.y);
+    if (card.type === 'list') card.results = entries;
+    Object.assign(card, { groupId:output.id, outputMemberKind:kind });
+    if (existing) {
+      card.id = existing.id;
+      Object.keys(existing).forEach(key => delete existing[key]);
+      Object.assign(existing, card);
+      cards.set(kind, existing);
+    } else {
+      graph.nodes.push(card);
+      cards.set(kind, card);
+    }
+  }
+  const removed = new Set([...byKind].filter(([kind]) => !cards.has(kind)).map(([, node]) => node.id));
+  if (removed.size) graph.nodes = graph.nodes.filter(node => !removed.has(node.id));
+  graph.edges = graph.edges.flatMap(edge => {
+    if (removed.has(edge.from) || removed.has(edge.to)) return [];
+    if (edge.from !== output.id && edge.fromItem != null && oldItems.has(edge.from)) {
+      const old = oldItems.get(edge.from)[edge.fromItem];
+      const index = resultItems(graph.nodes.find(node => node.id === edge.from)).indexOf(old);
+      return index < 0 ? [] : [{ ...edge, fromItem:index }];
+    }
+    if (edge.from !== output.id || (edge.fromItem == null && edge.fromGroup == null)) return [edge];
+    const item = items[edge.fromItem];
+    const card = cards.get(edge.fromGroup ?? item?.kind);
+    if (!card) return [];
+    const { fromGroup, fromItem, ...connection } = edge;
+    return [{ ...connection, from:card.id, ...(item ? { fromItem:groups.get(item.kind).indexOf(item) } : {}) }];
+  });
+  output.outputMembersReady = true;
+  pendingOutputLayouts.add(output);
+}
+
+function prepareRunInputs(inputs) {
+  const expanded = [];
+  const listSlots = [];
+  for (const input of inputs) {
+    const batch = input.generated && input.artifact?.kind === 'list' ? outputBatch(input.artifact) : null;
+    const group = batch?.size ? [...batch].map(([kind, artifact]) => {
+      const suffix = `${nodeLabels[kind]}${artifact.kind === 'list' ? ' List' : ''}`;
+      return { ...input, artifact, label:batch.size > 1 ? [input.label, suffix].filter(Boolean).join(' · ') : input.label };
+    }) : [input];
+    const lists = group.flatMap(({artifact}, index) => artifact?.kind === 'list' ? [expanded.length + index] : []);
+    if (lists.length === 1 && !input.bundled) listSlots.push(lists[0]);
+    expanded.push(...group);
+  }
+  return { inputs:expanded, listSlots };
+}
+
+function inputsForCombination(inputs, listSlots, combination) {
   const selected = [...inputs];
-  for (let slot = inputs.length - 1; slot >= 0; slot--) {
+  for (const slot of listSlots.toReversed()) {
     const input = inputs[slot];
-    if (input.artifact?.kind !== 'list') continue;
     const items = input.artifact.items;
     const length = BigInt(items.length);
     const item = items[Number(combination % length)];
@@ -2768,9 +3589,10 @@ function inputsForCombination(inputs, combination) {
 }
 
 async function runAgentIterations(node, payload, execution, report, publish) {
-  const lists = payload.inputs.filter(input => input.artifact?.kind === 'list');
-  const combineInputs = lists.length > 1;
-  const combinations = combineInputs ? lists.reduce((count, input) => count * BigInt(input.artifact.items.length), 1n) : 1n;
+  const { inputs:prepared, listSlots } = prepareRunInputs(payload.inputs);
+  const combineInputs = listSlots.length > 1;
+  const combinations = combineInputs
+    ? listSlots.reduce((count, slot) => count * BigInt(prepared[slot].artifact.items.length), 1n) : 1n;
   if (combinations === 0n) throw new Error('Add at least one item to each connected list before running this agent.');
   const iterations = BigInt(agentIterations(node.iterations));
   const total = combinations * iterations;
@@ -2779,80 +3601,233 @@ async function runAgentIterations(node, payload, execution, report, publish) {
     execution.check();
     const combination = step / iterations;
     const iteration = step % iterations;
-    const inputs = combineInputs ? inputsForCombination(payload.inputs, combination) : payload.inputs;
+    const inputs = combineInputs ? inputsForCombination(prepared, listSlots, combination) : prepared;
     const requestId = (step === 0n && payload.requestId) || uid('step');
     const prefix = [
       combinations > 1n && `Combination ${combination + 1n} of ${combinations}`,
       iterations > 1n && `Iteration ${iteration + 1n} of ${iterations}`
     ].filter(Boolean).join(' · ');
     const reportUpdate = update => {
-      if (execution.step !== requestId || execution.stopping) return;
+      if (!update || !execution.steps.has(activeStep) || execution.stopping) return;
+      execution.noteProgress();
       report(prefix && update?.kind === 'status' && update.text ? { ...update, text: `${prefix} · ${update.text}` } : update);
     };
-    execution.step = requestId;
+    const activeStep = { id:requestId, provider:payload.provider };
+    const interrupted = new Promise((_, reject) => {
+      activeStep.interrupt = () => reject(new BackendCancelledError());
+    });
+    execution.steps.add(activeStep);
+    execution.noteProgress();
     if (prefix) report({ kind:'status', text:prefix });
     try {
-      const response = await backend.runNode({ ...payload, requestId, inputs, ...(combineInputs ? { singleResult:true } : {}) }, reportUpdate);
+      const timeoutMs = Math.max(1, Math.ceil(execution.deadline - performance.now()));
+      const request = { ...payload, requestId, inputs, timeoutMs, ...(combineInputs ? { singleResult:true } : {}) };
+      const running = Promise.resolve().then(() => backend.runNode(request, reportUpdate));
+      const response = await Promise.race([running, interrupted]);
       execution.check();
       for (const step of response?.progress || []) reportUpdate({ kind:'status', text:String(step) });
       const artifact = responseArtifact(response);
       updateCliConnection(payload.agentId, true);
       if (publish) publish(artifact, step + 1n < total);
       if (total === 1n) return artifact;
-      if (!publish) items.push(...splitResult(artifact));
+      items.push(...splitResult(artifact));
     } catch (error) {
+      if (error?.code === 'stop-unconfirmed') throw error;
       execution.check();
       if (error instanceof BackendNotConnectedError || error.code === 'region-unavailable') updateCliConnection(payload.agentId, false);
       throw error;
     } finally {
-      execution.step = null;
+      execution.steps.delete(activeStep);
     }
   }
   return { kind:'list', items };
 }
 
-async function runNode(nodeId, trigger) {
+function openRunOptions(anchor) {
+  if (anchor.disabled) return;
+  if (contextMenuAnchor === anchor) { closeMenu(true); return; }
+  const id = anchor.dataset.runOptions;
+  const graph = project();
+  const node = graph.nodes.find(node => node.id === id);
+  if (!node) return;
+  const current = node.runMode === 'node' ? 'node' : 'workflow';
+  openMenu(Object.entries(runModes).map(([mode, option]) => ({
+    ...option, selected:mode === current,
+    action:() => {
+      if (mode === current) return;
+      rememberUndo(graph, captureFields(node, ['runMode']));
+      node.runMode = mode;
+      persist();
+      renderCanvas();
+      dom.nodes.querySelector(`[data-run-options="${CSS.escape(id)}"]`)?.focus({ preventScroll:true });
+    }
+  })), 0, 0, anchor);
+}
+
+async function runFrom(nodeId) {
   const p = project();
-  const node = p.nodes.find(item => item.id === nodeId);
-  if (!node || activeAgentRuns.has(node)) return;
+  const target = p.nodes.find(item => item.id === nodeId);
+  if (!target || activeAgentRuns.has(target) || queuedWorkflowNodes.has(target)) return;
+  if (target.runMode === 'node') return runNode(p, target);
+  let plan;
+  try { plan = workflowPlan(p, target, graphOwner(p)); }
+  catch (error) { toast(error.message); return; }
+  const { steps, wires, parents } = plan;
+  if (steps.some(({ node }) => activeAgentRuns.has(node) || queuedWorkflowNodes.has(node))) {
+    toast('A node in this workflow is already running.');
+    return;
+  }
+  steps.forEach(({ node }) => queuedWorkflowNodes.add(node));
+  const connections = new Map();
+  const groupInputs = new Map();
+  for (const graph of graphTree(graphOwner(p))) {
+    connections.set(graph, graph.edges.map(edge => ({ ...edge })));
+    for (const node of graph.nodes) {
+      if (node.type === 'group') groupInputs.set(node, groupDataMembers(graph, node.id));
+    }
+  }
+  const visuals = showWorkflowRoute(steps, wires, parents);
+  renderCanvas();
+  const fresh = new Map();
+  const read = (node, graph, item) => {
+    if (node.explicitOutput || typeof item === 'number' || !fresh.has(node)) return inputArtifact(node, graph, item, groupInputs);
+    const artifact = fresh.get(node);
+    return item === null ? artifact : outputGroupArtifact(artifact, item);
+  };
+  try {
+    const runs = new Map();
+    for (const { graph, node, requires } of steps) {
+      const run = Promise.all(requires.map(upstream => runs.get(upstream))).then(async results => {
+        if (results.some(artifact => !artifact) || !containsGraph(graph) || !graph.nodes.includes(node)) return;
+        const artifact = await runNode(graph, node, read, connections);
+        if (!artifact) return;
+        fresh.set(node, artifact);
+        const groups = outputBatch(artifact);
+        for (const result of linkedResultNodes(graph, node)) {
+          fresh.set(result, result.outputArtifactKind ? groups.get(result.outputArtifactKind) || null : artifact);
+        }
+        return artifact;
+      }).finally(() => visuals.settle(node));
+      runs.set(node, run);
+    }
+    const outcomes = await Promise.allSettled(runs.values());
+    const error = outcomes.find(outcome => outcome.status === 'rejected');
+    if (error) toast(error.reason?.message || 'Could not run the workflow.');
+  } finally {
+    visuals.close();
+    steps.forEach(({ node }) => queuedWorkflowNodes.delete(node));
+    if (graphOwner(project()) === graphOwner(p)) renderCanvas();
+  }
+}
+
+function runInputs(graph, node, read, connections) {
+  const edges = connections?.get(graph) || graph.edges;
+  return edges.filter(edge => edge.to === node.id).flatMap(edge => {
+    const source = graph.nodes.find(item => item.id === edge.from);
+    if (!source) {
+      if (connections) throw new Error('An input from the original run is no longer available. Run the updated workflow again.');
+      return [];
+    }
+    if (source.type === 'input') {
+      const parent = [...graphTree(graphOwner(graph))].find(candidate => candidate.nodes.some(item => item.space === graph));
+      if (parent) {
+        const host = parent.nodes.find(item => item.space === graph);
+        const inherited = runInputs(parent, host, read, connections);
+        if (inherited.length) return inherited;
+      }
+    }
+    const item = edgeOutputSelection(edge);
+    const artifact = read(source, graph, item);
+    const generated = item === null
+      && (['agent','subspace'].includes(source.type) || source.explicitOutput || source.outputArtifactKind);
+    return [{ graph, port:edge.toPort, node:source, item, artifact, generated, bundled:source.type === 'group',
+      label:inputLabel(source, graph, artifact, item) }];
+  });
+}
+
+function hasRunInput({ artifact }) {
+  if (artifact?.kind === 'text') return Boolean(artifact.text.trim());
+  if (artifact?.kind === 'list') return artifact.items.length > 0;
+  return Boolean(artifact);
+}
+
+async function runNode(p, node, read = inputArtifact, connections) {
+  const nodeId = node.id;
   if (node.type === 'agent' && claudeDraft(state.agents.find(agent => agent.id === node.agentId))) {
     toast('Claude Code is a draft.');
     return;
   }
   const root = graphOwner(p);
-  const inputs = p.edges.filter(edge => edge.to === nodeId).map(edge => {
-    const source = p.nodes.find(item => item.id === edge.from);
-    if (!source) return null;
-    const artifact = inputArtifact(source, p, edge.fromItem ?? null);
-    return { port:edge.toPort, node:source, item:edge.fromItem ?? null, artifact, label:inputLabel(source, p, artifact) };
-  }).filter(Boolean);
-  if (inputs.some(input => ['result','agent','subspace','input'].includes(input.node.type) && !input.artifact)) {
-    toast('Run the upstream node first.');
+  const connected = runInputs(p, node, read, connections);
+  const missing = connected.find(input => ['result','agent','subspace','input','group'].includes(input.node.type) && !input.artifact);
+  if (missing) {
+    toast(missing.node.type === 'input' ? 'Connect a source to this Subspace or wire local data to this node.'
+      : `${missing.label} has no result yet. Run it first or choose Run workflow.`);
     return;
   }
-  const issue = inputs.map(input => inputConnectionProblem(input.node, input.port, node, p, input.item)).find(Boolean);
+  const inputs = connected.filter(hasRunInput);
+  if (node.type === 'agent' && !inputs.length && !node.instruction?.trim()) {
+    toast('Connect an input or add an instruction in node settings.');
+    return;
+  }
+  const issue = inputs.map(input => inputConnectionProblem(input.node, input.port, node, input.graph, input.item, input.artifact)).find(Boolean);
   if (issue) {
     toast(issue);
     return;
   }
   activeAgentRuns.add(node);
-  trigger.disabled = true;
   const agent = state.agents.find(item => item.id === node.agentId);
   const output = reserveResult(p, node);
-  const activity = startChatActivity(p, node.type === 'subspace' ? { label:nodeTitle(node) } : chatNodeAgent(node, p));
-  const execution = { step:null, stopping:false, check() {
-    if (execution.stopping || !containsGraph(p)) throw new BackendCancelledError();
-  } };
+  const activity = startChatActivity(p, chatNodeAgent(node, p));
+  const started = performance.now();
+  const execution = {
+    steps:new Set(), stopping:false, activity, lastUpdate:started, deadline:started + RUN_TIMEOUT_MS,
+    noteProgress() {
+      execution.lastUpdate = performance.now();
+      if (p !== project()) return;
+      const notice = dom.nodes.querySelector(`[data-run-idle="${CSS.escape(output.id)}"]`);
+      if (notice) notice.hidden = true;
+    },
+    check() {
+      if (execution.stopping || !containsGraph(p)) throw new BackendCancelledError();
+      if (performance.now() >= execution.deadline) throw new Error('The agent reached the 60-minute run limit.');
+    }
+  };
   resultRequests.set(output, execution);
-  renderCanvas();
+  if (output.internalOutput) hiddenRuns.set(node, output);
+  if (p === project()) renderCanvas();
   const report = update => {
     activity.report(update);
-    if (typeof update?.text === 'string' && output.status === 'running'
+    if (update?.kind === 'status-end' && output.status === 'running') {
+      updateResultStage(output, activity.stage() || 'Processing the request…');
+    } else if (typeof update?.text === 'string' && output.status === 'running'
       && (update.kind === 'status' || update.text.length <= 140)) updateResultStage(output, update.text);
   };
   let feedEntrance;
+  const published = new Set();
+  const automaticItems = [];
   const publish = (artifact, more) => {
-    feedEntrance = storeRunResult(p, output, artifact);
+    let append = published.size > 0;
+    if (!output.internalOutput && !output.explicitOutput) {
+      automaticItems.push(...splitResult(artifact));
+      if (automaticItems.some(item => item.kind !== automaticItems[0].kind)) {
+        const previousKind = output.outputArtifactKind;
+        if (previousKind) {
+          for (const edge of p.edges) {
+            if (edge.from === output.id && edgeOutputSelection(edge) === null) edge.fromGroup = previousKind;
+          }
+        }
+        output.explicitOutput = true;
+        delete output.outputArtifactKind;
+        artifact = { kind:'list', items:automaticItems };
+        append = false;
+        published.clear();
+      }
+    }
+    const { ids, entrance } = storeWorkflowOutput(p, node, output, artifact, append);
+    ids.forEach(id => published.add(id));
+    node.outputResultIds = [...published];
+    feedEntrance = entrance;
     if (!more) return;
     persist();
     if (p === project()) {
@@ -2862,14 +3837,18 @@ async function runNode(nodeId, trigger) {
     feedEntrance = null;
   };
   try {
-    await trackAgentRequest(p, async () => {
+    const artifact = await trackAgentRequest(p, async () => {
       if (window.desktop?.openGraphFolder) {
-        await saveDesktop();
-        for (const input of inputs) input.artifact = inputArtifact(input.node, p, input.item);
+        if (!await saveDesktop()) throw new Error('Could not save the workspace before running.');
+        for (const input of inputs) input.artifact = read(input.node, input.graph, input.item);
       }
       execution.check();
-      if (node.type === 'subspace') publish(await runSubspace(node, root, inputs, execution, report), false);
-      else await runAgentIterations(node, { requestId:activity.id, projectId:root.id, graphId:p.id, nodeId, agentId:node.agentId,
+      if (node.type === 'subspace') {
+        const result = await runSubspace(node, root, inputs, execution, report);
+        publish(result, false);
+        return result;
+      }
+      return runAgentIterations(node, { requestId:activity.id, projectId:root.id, graphId:p.id, nodeId, agentId:node.agentId,
         provider:agent?.provider, folder:root.folder, instruction:node.instruction, imageInputMode:node.imageInputMode, inputs,
         codexSettings:codexSettings(node, agent), openCodeSettings:openCodeSettings(node, agent), copilotSettings:copilotSettings(node, agent),
         serverSettings:serverSettings(node, agent), streamSettings:streamSettings(node, agent) },
@@ -2877,12 +3856,16 @@ async function runNode(nodeId, trigger) {
     });
     if (!containsGraph(p)) return;
     output.status = 'complete';
-    const summary = p.nodes.includes(output) ? `${nodeLabels[resultArtifact(output)?.kind || 'result']} on the canvas` : '';
+    const summary = output.internalOutput ? 'Output ready' : p.nodes.includes(output)
+      ? (published.size > 1 ? 'Results on the canvas' : `${nodeLabels[resultArtifact(output)?.kind || 'result']} on the canvas`)
+      : '';
     activity.finish('complete', summary);
+    return artifact;
   } catch (err) {
     if (err instanceof BackendCancelledError) {
-      output.status = 'stopped';
-      activity.finish('stopped');
+      output.status = execution.stopNotice ? 'failed' : 'stopped';
+      if (execution.stopNotice) output.error = execution.stopNotice;
+      activity.finish(output.status, execution.stopNotice);
     } else {
       output.status = 'failed';
       output.error = err.message;
@@ -2893,6 +3876,7 @@ async function runNode(nodeId, trigger) {
     delete output.startedAt;
     delete output.progress;
     resultRequests.delete(output);
+    hiddenRuns.delete(node);
     activeAgentRuns.delete(node);
     if (containsGraph(p)) persist(true);
     if (p === project()) {
@@ -2910,17 +3894,33 @@ function responseArtifact(response) {
   return artifact;
 }
 
-function splitResult(artifact) {
-  return artifact.kind === 'list'
-    ? artifact.items.map(item => typeof item === 'string' ? { kind:'text', text:item } : item)
-    : [artifact];
-}
-
 async function runSubspace(node, root, inputs, execution, report) {
-  const artifact = await executeSubspace(node.space, inputs.map(input => input.artifact).filter(Boolean), {
+  const visualsByStep = new Map();
+  const visuals = [];
+  const actions = {
     check:execution.check,
     read: inputArtifact,
-    async run(step, artifacts, graph, sources) {
+    planned(graph, plan) {
+      const steps = plan.filter(({ node }) => ['agent','subspace'].includes(node.type));
+      const byId = new Map(steps.map(({ node }) => [node.id, node]));
+      const wires = plan.flatMap(({ node, dependencies }) => dependencies.flatMap(edge => {
+        const owner = byId.get(edge.from) || byId.get(node.id);
+        return owner ? [{ graph, edge, owners:[owner] }] : [];
+      }));
+      const active = showWorkflowRoute(steps.map(({ node }) => ({ graph, node })), wires);
+      visuals.push(active);
+      steps.forEach(({ node }) => visualsByStep.set(node, active));
+    },
+    settled(node) { visualsByStep.get(node)?.settle(node); },
+    produced(graph, source, result) {
+      if (!linkedResultNodes(graph, source).some(output => output.explicitOutput)) return;
+      storeExplicitOutputs(graph, source, result);
+      if (graph === project()) renderCanvas();
+    },
+    async run(step, inputs, graph) {
+      if (activeAgentRuns.has(step) || queuedWorkflowNodes.has(step)) throw new Error('A node in this Subspace is already running.');
+      const data = inputs.filter(hasRunInput);
+      if (!data.length && !step.instruction?.trim()) throw new Error('Connect an input or add an instruction in node settings.');
       const agent = state.agents.find(item => item.id === step.agentId);
       report({ kind:'status', text:`Running ${agent?.name || 'agent'} in ${graph.name}…` });
       const activity = startChatActivity(graph, chatNodeAgent(step, graph));
@@ -2931,8 +3931,12 @@ async function runSubspace(node, root, inputs, execution, report) {
           agentId:step.agentId, provider:agent?.provider, folder:root.folder, instruction:step.instruction, imageInputMode:step.imageInputMode,
           codexSettings:codexSettings(step, agent), openCodeSettings:openCodeSettings(step, agent), copilotSettings:copilotSettings(step, agent),
           serverSettings:serverSettings(step, agent), streamSettings:streamSettings(step, agent),
-          inputs:artifacts.map((artifact, index) => ({ port:'data', artifact, label:inputLabel(sources[index], graph, artifact) })) },
-        execution, update => { activity.report(update); report(update); });
+          inputs:data.map(({ artifact, source, generated, selection, bundled }) => ({ port:'data', artifact, generated, bundled,
+            label:inputLabel(source, graph, artifact, selection) })) },
+        execution, update => {
+          activity.report(update);
+          if (update?.kind !== 'message') report(update);
+        });
         activity.finish('complete');
         return artifact;
       } catch (error) {
@@ -2944,13 +3948,23 @@ async function runSubspace(node, root, inputs, execution, report) {
         if (project() === graph) renderCanvas();
       }
     }
-  });
-  execution.check();
-  return artifact;
+  };
+  try {
+    const artifact = await executeSubspace(node.space, inputs.filter(input => input.artifact), actions);
+    execution.check();
+    return artifact;
+  } finally {
+    visuals.forEach(route => route.close());
+  }
 }
 
-function inputArtifact(node, graph = project(), item = null) {
+function inputArtifact(node, graph = project(), item = null, groupInputs) {
   if (!node) return null;
+  if (typeof item === 'string') return outputGroupArtifact(resultArtifact(node), item);
+  if (item === null && (node.type === 'group' || (node.explicitOutput && node.outputMembersReady))) {
+    const members = groupInputs?.get(node) || groupDataMembers(graph, node.id);
+    return groupArtifact(members.map(member => inputArtifact(member, graph, null, groupInputs)));
+  }
   if (node.type === 'result') return resultArtifact(node, item);
   if (node.type === 'prompt') return { kind: 'text', text: node.body };
   if (node.type === 'list') {
@@ -2958,99 +3972,21 @@ function inputArtifact(node, graph = project(), item = null) {
     return { kind:'list', items:resultItems(node).filter(value => value.kind !== 'text' || value.text.trim()) };
   }
   if (node.type === 'subspace' || node.type === 'agent') {
-    const edge = graph.edges.findLast(edge => edge.from === node.id && edge.toPort === 'input');
-    const result = edge && graph.nodes.find(item => item.id === edge.to);
-    return result ? resultArtifact(result) : null;
+    const outputs = linkedResultNodes(graph, node);
+    const ready = node.outputResultIds ? outputs.filter(result => node.outputResultIds.includes(result.id))
+      : outputs.filter(result => !result.internalOutput);
+    const artifacts = ready.map(result => inputArtifact(result, graph))
+      .filter(artifact => artifact && (artifact.kind !== 'list' || artifact.items.length));
+    if (node.type === 'agent' && !node.outputResultIds && !ready.some(result => result.outputArtifactKind)) {
+      return artifacts.at(-1) || null;
+    }
+    return artifacts.length > 1 ? { kind:'list', items:artifacts.flatMap(splitResult) } : artifacts[0] || null;
   }
   if (node.type === 'reference' && isImageSource(node.image)) {
     return { kind:'image', image:node.image, name:node.imageName, ...(node.imagePath ? { path:node.imagePath } : {}) };
   }
   return normalizeArtifact(node.artifact);
 }
-
-async function sendMessage() {
-  const input = $('#chatInput'), text = input.value.trim(); if (!text && !pendingFiles.length) return;
-  const p = project(), root = graphOwner(p);
-  const fallback = defaultChatAgent();
-  const defaultKey = `agent:${fallback.id}`;
-  const selected = selectedChatAgent(p);
-  const target = selected || { key:defaultKey, label:fallback.name, agent:fallback };
-  if (claudeDraft(target.agent)) { toast('Claude Code is a draft.'); return; }
-  const message = { id:uid('msg'), role:'user', chatAgentKey:target.key, text,
-    attachments:pendingFiles.map(f => ({ name:f.name, size:f.size, type:f.type })), createdAt:new Date().toISOString() };
-  const history = p.messages.filter(item => ['user', 'agent'].includes(item.role) && isChatMessageFor(item, target.key, defaultKey)).slice(-24)
-    .map(item => ({ role:item.role, text:item.text }));
-  const files = pendingFiles;
-  clearAttachments(); p.messages.push(message); input.value = ''; renderChat(true);
-  const activity = startChatActivity(p, target);
-  try {
-    const response = await trackAgentRequest(p, () => backend.sendMessage({ requestId:activity.id, projectId:root.id, graphId:p.id,
-      folder:root.folder, history, message, files, nodeId:target.node?.id, agentId:target.agent?.id, provider:target.agent?.provider || '', imageInputMode:target.node?.imageInputMode,
-      codexSettings:target.node ? codexSettings(target.node, target.agent) : null,
-      openCodeSettings:target.node ? openCodeSettings(target.node, target.agent) : null,
-      copilotSettings:target.node ? copilotSettings(target.node, target.agent) : null,
-      serverSettings:target.node ? serverSettings(target.node, target.agent) : null,
-      streamSettings:target.node ? streamSettings(target.node, target.agent) : null, resolveAttachments:() => resolveChatAttachments(files) }, activity.report));
-    if (!containsGraph(p)) return;
-    for (const step of response?.progress || []) activity.report({ kind:'status', text:String(step) });
-    if (response?.text) p.messages.push({ id:uid('msg'), role:'agent', chatAgentKey:target.key,
-      text:String(response.text), agentName:target.label, createdAt:new Date().toISOString() });
-    if (response?.text) updateCliConnection(target.agent?.id, true);
-    activity.finish('complete');
-  } catch (err) {
-    if (err instanceof BackendNotConnectedError || err.code === 'region-unavailable') updateCliConnection(target.agent?.id, false);
-    activity.finish(err instanceof BackendNotConnectedError ? 'disconnected' : 'failed', err.message);
-    reportAgentError(err, p);
-  }
-}
-
-async function resolveChatAttachments(files) {
-  return Promise.all(files.map(async file => {
-    if (/^image\/(?:png|jpeg|webp|gif|bmp)$/.test(file.type)) {
-      return { kind:'image', image:await readImage(file), name:file.name };
-    }
-    const path = window.desktop?.pathForFile(file);
-    if (!path) throw new Error('Could not open the attachment.');
-    return window.desktop.inspectPath(path);
-  }));
-}
-
-function startDictation(target, onChange, onEnd) {
-  stopDictation();
-  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!Speech) { toast('Speech recognition is unavailable on this system.'); return false; }
-  const recognition = new Speech(); recognition.lang = 'ru-RU'; recognition.continuous = true; recognition.interimResults = true;
-  const start = target.value || '';
-  recognition.onresult = ev => {
-    const transcript = [...ev.results].map(result => result[0].transcript).join(' ');
-    target.value = [start, transcript].filter(Boolean).join(start && transcript ? ' ' : '');
-    onChange?.(target.value);
-  };
-  recognition.onerror = ev => { if (ev.error !== 'no-speech' && ev.error !== 'aborted') toast(ev.error === 'not-allowed' ? 'Microphone access is required.' : 'Could not recognize speech.'); };
-  recognition.onend = () => { dictation = null; onEnd?.(); };
-  try { recognition.start(); dictation = recognition; return true; }
-  catch { toast('Could not start the microphone.'); return false; }
-}
-function stopDictation() { if (dictation) { const active = dictation; dictation = null; try { active.stop(); } catch {} } $('#dictationIndicator')?.classList.add('hidden'); $('#dictationButton')?.classList.remove('recording'); }
-function toggleChatDictation() {
-  if (dictation) { stopDictation(); return; }
-  const active = startDictation($('#chatInput'), null, () => { $('#dictationIndicator').classList.add('hidden'); $('#dictationButton').classList.remove('recording'); });
-  if (active) { $('#dictationIndicator').classList.remove('hidden'); $('#dictationButton').classList.add('recording'); }
-}
-function openVoiceMode() {
-  stopDictation();
-  modal(`<div class="modal voice-modal" role="dialog" aria-modal="true" aria-labelledby="voiceTitle"><div class="modal-header"><div style="text-align:left"><span class="modal-overline">VOICE MODE</span><h2 id="voiceTitle">Voice input</h2></div><button class="icon-button" data-close-modal aria-label="Close">${icon('close')}</button></div><div id="voiceOrb" class="voice-orb">${icon('mic')}</div><div class="voice-status" id="voiceStatus"><strong>Ready to record</strong></div><div class="voice-timer" id="voiceTimer">00:00</div><textarea id="voiceTranscript" class="form-input" style="height:70px;padding:10px;resize:vertical" placeholder="Transcription appears here…" aria-label="Transcription"></textarea><div class="voice-controls"><button class="secondary-button" id="voiceToggle">Start recording</button><button class="header-button primary" id="voiceToChat">Insert into chat</button></div><p class="voice-note">Dictation uses your system’s speech recognition and may require internet access.</p></div>`);
-  let seconds = 0;
-  const start = () => {
-    const active = startDictation($('#voiceTranscript'), null, () => { $('#voiceOrb')?.classList.remove('active'); if ($('#voiceStatus')) $('#voiceStatus').textContent = 'Recording stopped'; if ($('#voiceToggle')) $('#voiceToggle').textContent = 'Resume recording'; clearInterval(voiceInterval); });
-    if (!active) return;
-    $('#voiceOrb').classList.add('active'); $('#voiceStatus').innerHTML = '<strong>Listening…</strong>'; $('#voiceToggle').textContent = 'Stop';
-    clearInterval(voiceInterval); voiceInterval = setInterval(() => { seconds++; $('#voiceTimer').textContent = `${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`; }, 1000);
-  };
-  $('#voiceToggle').addEventListener('click', () => dictation ? stopDictation() : start());
-  $('#voiceToChat').addEventListener('click', () => { const content = $('#voiceTranscript').value.trim(); if (!content) { toast('Record or enter a message first.'); return; } $('#chatInput').value = [$('#chatInput').value.trim(), content].filter(Boolean).join(' '); closeModal(); $('#chatInput').focus(); });
-}
-
 
 function readImage(file) {
   return new Promise((resolve, reject) => {
@@ -3129,12 +4065,12 @@ async function readFileArtifact(file) {
   }
   if (path && window.desktop?.inspectPath) return window.desktop.inspectPath(path);
   if (window.desktop?.importClipboardFile) return window.desktop.importClipboardFile(file.name, new Uint8Array(await file.arrayBuffer()));
-  throw new Error('Open Apsis for Windows to import this file.');
+  throw new Error('Open appsis for Windows to import this file.');
 }
 
-function placeImportedArtifacts(p, artifacts, point, destination = null) {
+function placeImportedArtifacts(p, artifacts, point, destination = null, groupKind) {
   if (!containsGraph(p) || !artifacts.length || (destination && !p.nodes.includes(destination))) return;
-  if (destination) { addItemsToList(p, destination, artifacts); return; }
+  if (destination) { addItemsToList(p, destination, artifacts, { groupKind }); return; }
   const bounds = dom.stage.getBoundingClientRect();
   const { x, y, zoom } = p.view;
   const origin = point || { x:(bounds.width / 2 - x) / zoom, y:(bounds.height / 2 - y) / zoom };
@@ -3150,10 +4086,10 @@ function placeImportedArtifacts(p, artifacts, point, destination = null) {
   persist(true);
 }
 
-async function importFiles(files, point, p, destination = null) {
+async function importFiles(files, point, p, destination = null, groupKind) {
   const results = await Promise.allSettled(files.map(readFileArtifact));
   const artifacts = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
-  placeImportedArtifacts(p, artifacts, point, destination);
+  placeImportedArtifacts(p, artifacts, point, destination, groupKind);
   const failed = results.length - artifacts.length;
   if (failed) toast(`${failed === 1 ? 'One file could' : `${failed} files could`} not be imported.`);
 }
@@ -3207,6 +4143,12 @@ function hasDroppedFiles(event) {
   return event.dataTransfer?.types.includes('Files');
 }
 
+function listDropTarget(graph, target) {
+  const grid = target?.closest('.result-grid');
+  const node = grid && graph.nodes.find(node => node.id === grid.closest('.node').dataset.node);
+  return node && node.status !== 'running' ? { grid, node, groupKind:grid.dataset.outputGroup } : null;
+}
+
 function isEditable(element) {
   return element?.isContentEditable || Boolean(element?.closest?.('input:not(.comment-text[readonly]), textarea, select'));
 }
@@ -3216,16 +4158,14 @@ function duplicateNode(source, point) {
   copy.id = uid('node');
   copy.x = point.x;
   copy.y = point.y;
+  delete copy.outputResultIds;
   if (copy.space) {
     copy.space.id = copy.id;
     copy.space.messages = [];
-    const oldNodes = copy.space.nodes;
-    copy.space.nodes = oldNodes.map(node => duplicateNode(node, node));
-    const ids = new Map(oldNodes.map((node, index) => [node.id, copy.space.nodes[index].id]));
-    copy.space.edges = copy.space.edges.map(edge => ({ ...edge, id:uid('edge'), from:ids.get(edge.from), to:ids.get(edge.to) }));
+    Object.assign(copy.space, duplicateNodeGroup(source.space.nodes, source.space.edges));
   }
-  if (copy.type === 'result' && !resultArtifact(copy)) {
-    copy.status = 'idle';
+  if (copy.type === 'result' && (copy.status === 'running' || !resultArtifact(copy))) {
+    copy.status = resultArtifact(copy) ? 'complete' : 'idle';
     delete copy.error;
     delete copy.startedAt;
     delete copy.progress;
@@ -3233,21 +4173,42 @@ function duplicateNode(source, point) {
   return copy;
 }
 
+function duplicateNodeGroup(nodes, edges, pointFor = node => node) {
+  const copies = new Map(nodes.map(node => [node.id, duplicateNode(node, pointFor(node))]));
+  for (const copy of copies.values()) {
+    const owner = copies.get(copy.groupId);
+    if (owner) copy.groupId = owner.id;
+    else {
+      delete copy.groupId;
+      delete copy.outputMemberKind;
+    }
+  }
+  return {
+    nodes:[...copies.values()],
+    edges:edges.filter(edge => copies.has(edge.from) && copies.has(edge.to))
+      .map(edge => ({ ...edge, id:uid('edge'), from:copies.get(edge.from).id, to:copies.get(edge.to).id }))
+  };
+}
+
 function onCopy(event) {
-  if (!event.clipboardData || !dom.stage.contains(document.activeElement) || isEditable(event.target)
-    || window.getSelection()?.type === 'Range') return;
+  if (!event.clipboardData || !dom.stage.contains(document.activeElement) || window.getSelection()?.type === 'Range') return;
   const p = project();
-  const nodes = p.nodes.filter(node => selectedNodes.has(node.id) && !['input','output'].includes(node.type));
+  const item = p.nodes.includes(selectedList) ? resultArtifact(selectedList, selectedList.activeResult ?? null) : null;
+  if (isEditable(event.target) && !(item && event.target.matches('.feed-text-content textarea')
+    && event.target.selectionStart === event.target.selectionEnd)) return;
+  const copiedNode = nodeForListItem(item, { x:0, y:0 });
+  const selection = groupSelection(p, selectedNodes);
+  const nodes = copiedNode ? [copiedNode] : p.nodes.filter(node => selection.has(node.id) && !['input','output'].includes(node.type));
   if (!nodes.length) return;
   const ids = new Set(nodes.map(node => node.id));
   const edges = p.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to));
   const token = uid('clipboard');
   clipboardNode = { token, ...structuredClone({ nodes, edges }) };
   event.clipboardData.setData(NODE_CLIPBOARD_MIME, token);
-  const artifact = nodes.length === 1 ? inputArtifact(nodes[0]) : null;
-  if (artifact?.kind === 'text') event.clipboardData.setData('text/plain', artifact.text);
-  if (artifact?.kind === 'list' && artifact.items.every(item => typeof item === 'string' || item.kind === 'text')) {
-    event.clipboardData.setData('text/plain', artifact.items.map(item => typeof item === 'string' ? item : item.text).join('\n'));
+  const content = nodes.length === 1 ? inputArtifact(nodes[0]) : null;
+  if (content?.kind === 'text') event.clipboardData.setData('text/plain', content.text);
+  if (content?.kind === 'list' && content.items.every(item => typeof item === 'string' || item.kind === 'text')) {
+    event.clipboardData.setData('text/plain', content.items.map(item => typeof item === 'string' ? item : item.text).join('\n'));
   }
   event.preventDefault();
 }
@@ -3262,7 +4223,7 @@ function pasteTarget() {
 
 function pasteText(context, text) {
   if (!text?.trim() || !containsGraph(context.graph)) return;
-  if (context.destination && context.graph.nodes.includes(context.destination)) addTextToList(context.graph, context.destination, text);
+  if (context.destination && context.graph.nodes.includes(context.destination)) addTextToList(context.graph, context.destination, text, false, context.groupKind);
   else if (!context.destination) addNode('prompt', { body:text }, context.point, context.graph);
 }
 
@@ -3271,7 +4232,7 @@ async function pasteWindowsFiles(context, text = '', ticket = null) {
     const result = await window.desktop.clipboardFiles();
     if (ticket?.received) return;
     if (ticket && (result?.artifacts?.length || result?.failed)) ticket.completedAt = performance.now();
-    if (result?.artifacts?.length) placeImportedArtifacts(context.graph, result.artifacts, context.point, context.destination);
+    if (result?.artifacts?.length) placeImportedArtifacts(context.graph, result.artifacts, context.point, context.destination, context.groupKind);
     else if (!result?.failed) pasteText(context, text);
     if (result?.failed) toast('Some clipboard files could not be imported.');
   } catch {
@@ -3296,7 +4257,7 @@ function onPaste(event) {
   if (isEditable(event.target) || !dom.modal.classList.contains('hidden')) return;
   const token = event.clipboardData?.getData(NODE_CLIPBOARD_MIME);
   const context = ticket?.context || pasteTarget();
-  const { graph:p, point, destination } = context;
+  const { graph:p, point, destination, groupKind } = context;
   const text = event.clipboardData?.getData('text/plain');
   const copy = token && clipboardNode?.token === token ? clipboardNode : null;
   const items = [...(event.clipboardData?.items || [])];
@@ -3312,19 +4273,18 @@ function onPaste(event) {
       return node.type === 'prompt' ? { ...artifact, editable:true } : artifact;
     });
     if (artifacts && artifacts.every(Boolean)) {
-      addItemsToList(p, destination, artifacts.flatMap(splitResult));
+      addItemsToList(p, destination, artifacts.flatMap(splitResult), { groupKind });
       return;
     }
     const bounds = dom.stage.getBoundingClientRect();
     const location = point || worldPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
     const left = Math.min(...clipboardNode.nodes.map(node => node.x));
     const top = Math.min(...clipboardNode.nodes.map(node => node.y));
-    const nodes = clipboardNode.nodes.map(node => duplicateNode(node, {
+    const { nodes, edges } = duplicateNodeGroup(copy.nodes, copy.edges, node => ({
       x: location.x + node.x - left, y: location.y + node.y - top
     }));
-    const ids = new Map(clipboardNode.nodes.map((node, index) => [node.id, nodes[index].id]));
     p.nodes.push(...nodes);
-    p.edges.push(...clipboardNode.edges.map(edge => ({ ...edge, id:uid('edge'), from:ids.get(edge.from), to:ids.get(edge.to) })));
+    p.edges.push(...edges);
     rememberInsertion(p, nodes);
     setSelected(nodes.map(node => node.id));
     persist();
@@ -3332,20 +4292,13 @@ function onPaste(event) {
     if (nodes.some(node => node.type === 'subspace')) renderProjectList();
     return;
   }
-  if (files.length) { event.preventDefault(); void importFiles(files, point, p, destination); return; }
+  if (files.length) { event.preventDefault(); void importFiles(files, point, p, destination, groupKind); return; }
   if (window.desktop?.clipboardFiles && (!text?.trim() || pathText)) {
     event.preventDefault();
     void pasteWindowsFiles(context, text);
     return;
   }
   if (text?.trim()) { event.preventDefault(); pasteText(context, text); }
-}
-
-function clearAttachments() {
-  pendingFiles = [];
-  $('#attachmentInput').value = '';
-  $('#pendingAttachments').classList.add('hidden');
-  $('#pendingAttachments').textContent = '';
 }
 
 function selectProject(id, subspaceId = null) {
@@ -3357,9 +4310,6 @@ function selectProject(id, subspaceId = null) {
   state.activeSubspaceId = subspaceId;
   selectedNodes = new Set();
   selection = null;
-  clearAttachments();
-  stopDictation();
-  $('#chatInput').value = '';
   persist();
   renderAll();
   const graph = project();
@@ -3379,19 +4329,19 @@ function feedPositions(node) {
   return [...(grid?.querySelectorAll('.result-entry') || [])].map(entry => entry.getBoundingClientRect());
 }
 
-function animateFeedInsertion(node, positions, count) {
+function animateFeedInsertion(node, positions, count, at = 0) {
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const grid = nodeChip(node.id)?.closest('.node')?.querySelector('.feed-grid');
   if (!grid) return;
   const zoom = project().view.zoom;
   const motion = { duration:420, easing:'cubic-bezier(.22,.66,.28,1)' };
   const animations = [...grid.querySelectorAll('.result-entry')].flatMap((entry, index) => {
-    if (index < count) return [entry.animate([
+    if (index >= at && index < at + count) return [entry.animate([
       { opacity:0, transform:'translateY(-8px) scale(.975)' },
       { opacity:.22, offset:.28 },
       { opacity:1, transform:'none' }
     ], motion)];
-    const previous = positions[index - count];
+    const previous = positions[index < at ? index : index - count];
     if (!previous) return [];
     const offset = (previous.top - entry.getBoundingClientRect().top) / zoom;
     return Math.abs(offset) < .5 ? [] : [entry.animate([{ translate:`0px ${offset}px` }, { translate:'0px 0px' }], motion)];
@@ -3404,32 +4354,40 @@ function animateFeedInsertion(node, positions, count) {
   if (animations.length) requestAnimationFrame(followWires);
 }
 
-function addTextToList(graph, node, text = '', edit = false) {
+function addTextToList(graph, node, text = '', edit = false, groupKind) {
   const item = { kind:'text', text, editable:true };
   if (edit) expandedFeedTexts.add(item);
-  addItemsToList(graph, node, [item], edit);
+  addItemsToList(graph, node, [item], { edit, select:edit, groupKind });
 }
 
-function addItemsToList(graph, node, items, edit = false) {
-  if (!containsGraph(graph) || !graph.nodes.includes(node) || !items.length) return;
-  const before = graph === project() ? feedPositions(node) : [];
+function addItemsToList(graph, node, items, { edit = false, select = false, at, groupKind } = {}) {
+  if (!containsGraph(graph) || !graph.nodes.includes(node) || !items.length) return false;
+  const index = at ?? (groupKind ? Math.max(0, resultItems(node).findIndex(item => item.kind === groupKind)) : 0);
+  const before = !groupKind && graph === project() ? feedPositions(node) : [];
   const commit = captureListEdit(graph, node);
-  prependListItems(graph, node, items);
+  if (!insertListItems(graph, node, items, index, groupKind)) {
+    if (graph === project()) toast('A list can only contain items of one type.');
+    return false;
+  }
   commit();
-  if (edit && graph === project()) selectListItem(node, 0);
+  if (select && graph === project()) selectListItem(node, index);
   persist(true);
-  if (graph !== project()) return;
+  if (graph !== project()) return true;
   renderCanvas();
-  animateFeedInsertion(node, before, items.length);
-  const field = edit ? resultEntry(node.id, 0)?.querySelector('textarea') : dom.stage;
+  if (!groupKind) animateFeedInsertion(node, before, items.length, index);
+  const field = edit ? resultEntry(node.id, index)?.querySelector('textarea') : dom.stage;
   field?.focus({ preventScroll:true });
+  return true;
 }
 
 function editList(control, removeIndex) {
   const graph = project();
   const node = graph.nodes.find(item => item.id === control.closest('.node').dataset.node);
   if (!node) return;
-  if (removeIndex === undefined) { addTextToList(graph, node, '', true); return; }
+  if (removeIndex === undefined) {
+    addTextToList(graph, node, '', true, control.closest('[data-output-section]')?.dataset.outputSection);
+    return;
+  }
   deleteListItem(graph, node, removeIndex);
 }
 
@@ -3550,7 +4508,7 @@ function updateListDrop(mode, element, event) {
       if (!card || element.contains(card)) return false;
       const target = graph.nodes.find(node => node.id === card.closest('.node').dataset.node);
       if (!target || target.status === 'running') return false;
-      return card.matches('.result-grid') ? acceptsListItem(target, mode.listItem)
+      return card.matches('.result-grid') ? acceptsListItem(target, mode.listItem, card.dataset.outputGroup)
         : standaloneListItem(target, inputArtifact)?.kind === mode.listItem.kind;
     });
   if (mode.listDrop !== drop) {
@@ -3571,18 +4529,50 @@ function dragResultItem(event, mode, dx, dy) {
     mode.moved = true;
     dom.stage.setPointerCapture(event.pointerId);
     dom.stage.classList.add('dragging-result');
-    mode.entry.classList.add('result-item-dragging');
+    if (!mode.duplicate) mode.entry.classList.add('result-item-dragging');
     mode.preview = document.createElement('div');
     mode.preview.className = 'result-drag-preview';
     mode.preview.setAttribute('aria-hidden', 'true');
     const artifact = mode.artifact;
     mode.preview.innerHTML = artifact.kind === 'image' ? `<img src="${esc(artifact.image)}" alt="">`
       : artifact.kind === 'text' ? `${icon('node-text')}<span>${esc(artifact.text.slice(0, 90))}</span>`
-      : `${icon('node-video')}<span>${esc(artifact.name || 'Video')}</span>`;
+      : `${icon({ audio:'node-audio', video:'node-video' }[artifact.kind] || 'chat-file')}`
+        + `<span>${esc(artifact.name || nodeLabels[artifact.kind])}</span>`;
     document.body.append(mode.preview);
   }
   Object.assign(mode.preview.style, { left:`${event.clientX + 14}px`, top:`${event.clientY + 14}px` });
+  if (mode.duplicate) {
+    const target = listDropTarget(mode.graph, document.elementFromPoint(event.clientX, event.clientY));
+    const grid = target && acceptsListItem(target.node, mode.artifact, target.groupKind) ? target.grid : null;
+    if (mode.listDrop !== grid) {
+      mode.listDrop?.classList.remove('list-drop-active');
+      mode.listDrop = grid;
+      grid?.classList.add('list-drop-active');
+    }
+  }
   event.preventDefault();
+}
+
+function finishListItemCopy(event, mode, hit) {
+  const graph = mode.graph;
+  const artifact = structuredClone(mode.artifact);
+  const target = listDropTarget(graph, hit);
+  if (target) {
+    if (!acceptsListItem(target.node, artifact, target.groupKind)) return false;
+    const rows = [...target.grid.querySelectorAll('.result-row')];
+    const row = rows.find(row => event.clientY <= row.getBoundingClientRect().bottom) || rows.at(-1);
+    const entries = [...(row?.children || [])];
+    const stacked = target.grid.classList.contains('feed-grid');
+    const next = entries.find(entry => {
+      const bounds = entry.querySelector('.result-tile').getBoundingClientRect();
+      return stacked ? event.clientY < bounds.top + bounds.height / 2 : event.clientX < bounds.left + bounds.width / 2;
+    });
+    const at = next ? Number(next.dataset.resultItem) : entries.length ? Number(entries.at(-1).dataset.resultItem) + 1 : 0;
+    return addItemsToList(graph, target.node, [artifact], { select:true, at, groupKind:target.groupKind });
+  }
+  if (!isBlankCanvas(hit)) return false;
+  const point = worldPoint(event.clientX, event.clientY);
+  return Boolean(insertNode(graph, nodeForListItem(artifact, { x:point.x - 30, y:point.y - NODE_CHIP_CENTER * 2 - 24 })));
 }
 
 function finishListDrag(event, mode) {
@@ -3590,8 +4580,10 @@ function finishListDrag(event, mode) {
   if (graph !== project() || event?.type !== 'pointerup' || !mode.moved) return false;
   let target = null;
   let previousPositions = [];
+  const groupKind = mode.listDrop?.dataset.outputGroup;
   if (mode.type === 'result-item') {
     const hit = document.elementFromPoint(event.clientX, event.clientY);
+    if (mode.duplicate) return finishListItemCopy(event, mode, hit);
     if (!isBlankCanvas(hit)) return false;
     const list = graph.nodes.find(node => node.id === mode.id);
     if (!list || list.status === 'running') return false;
@@ -3608,7 +4600,7 @@ function finishListDrag(event, mode) {
     if (!list || list.status === 'running' || !source || !mode.listItem) return false;
     previousPositions = feedPositions(list);
     const restore = captureListEdit(graph, list, mode.before);
-    if (!appendListItem(graph, list, source, mode.listItem, standaloneListItem(list, inputArtifact), mode.listInsertion?.index)) {
+    if (!appendListItem(graph, list, source, mode.listItem, standaloneListItem(list, inputArtifact), mode.listInsertion?.index, groupKind)) {
       toast('This move would create a connection loop.');
       return false;
     }
@@ -3619,11 +4611,12 @@ function finishListDrag(event, mode) {
   if (target && mode.listInsertion) {
     mode.listInsertion.settle(() => {
       renderCanvas();
-      return nodeChip(target.id)?.closest('.node')?.querySelector('.result-grid');
+      const selector = groupKind ? `.result-grid[data-output-group="${CSS.escape(groupKind)}"]` : '.result-grid';
+      return nodeChip(target.id)?.closest('.node')?.querySelector(selector);
     });
   } else {
     renderCanvas();
-    if (target && isFeedList(resultItems(target))) animateFeedInsertion(target, previousPositions, 1);
+    if (target && !groupKind && isFeedList(resultItems(target))) animateFeedInsertion(target, previousPositions, 1);
   }
   persist(true);
   return true;
@@ -3730,6 +4723,7 @@ function onStagePointerDown(event) {
     return;
   }
   if (event.button !== 0) return;
+  if (event.target.closest('[data-open-text]')) return;
   if (findEdgeHit(event.target, event.clientX, event.clientY)) return;
   if (isBlankCanvas(event.target)) {
     selectNode(null);
@@ -3783,10 +4777,10 @@ function onStagePointerDown(event) {
   if (arrow) {
     const source = project().nodes.find(node => node.id === arrow.dataset.connectFrom);
     if (!source) return;
-    const item = arrow.dataset.connectItem === undefined ? null : Number(arrow.dataset.connectItem);
+    const item = arrow.dataset.connectGroup ?? (arrow.dataset.connectItem === undefined ? null : Number(arrow.dataset.connectItem));
     if (item === null) selectNode(source.id);
     else selectListItem(source, item);
-    const wire = (item === null ? outputKind(source) : resultArtifact(source, item)?.kind) || 'result';
+    const wire = (item === null ? outputKind(source) : inputArtifact(source, project(), item)?.kind) || 'result';
     pointerMode = {
       type: 'connect', pointerId: event.pointerId, from: arrow.dataset.connectFrom, item,
       startX: event.clientX, startY: event.clientY
@@ -3801,25 +4795,32 @@ function onStagePointerDown(event) {
   if (event.target.closest('.inspector-mini, .zoom-controls, [data-edge-id]')) return;
   const resultTile = event.target.closest('.result-tile');
   const videoToolbar = event.target.closest('[data-video-toolbar]');
-  if (resultTile && !videoToolbar && !event.target.closest('.result-item-actions')) {
+  const copyGroup = event.altKey && selectedNodes.size > 1 && selectedNodes.has(article?.dataset.node);
+  const itemSurface = resultTile && !videoToolbar && !event.target.closest('.result-item-actions');
+  if (itemSurface && !copyGroup) {
     const graph = project();
     const list = graph.nodes.find(node => node.id === article?.dataset.node);
     const item = Number(resultTile.dataset.resultChoice);
     const artifact = list && resultArtifact(list, item);
-    const movable = isVisualMedia(artifact) || (artifact?.kind === 'text' && !listTextUsesPointer(event, graph.view.zoom));
+    const duplicate = event.altKey && Boolean(artifact);
+    const movable = duplicate || isVisualMedia(artifact) || (artifact?.kind === 'text' && !listTextUsesPointer(event, graph.view.zoom));
     if (list?.status !== 'running' && movable) {
       pointerMode = { type:'result-item', pointerId:event.pointerId, id:list.id, graph, item, artifact,
-        entry:resultTile.parentElement, startX:event.clientX, startY:event.clientY };
+        duplicate, entry:resultTile.parentElement, startX:event.clientX, startY:event.clientY };
+      if (duplicate) {
+        selectListItem(list, item);
+        dom.stage.focus({ preventScroll:true });
+        event.preventDefault();
+      }
       return;
     }
   }
   const listEntry = event.target.closest('[data-result-item]');
-  if (!listEntry && (!article || !selectedNodes.has(article.dataset.node) || event.altKey)) selectNode(article?.dataset.node || null);
+  if (!listEntry && (!article || !selectedNodes.has(article.dataset.node))) selectNode(article?.dataset.node || null);
   const chip = event.target.closest('[data-chip-node]');
-  const title = event.target.closest('.node-title');
   const text = event.target.closest('.prompt-text, .note-body');
   const noteBody = text?.classList.contains('note-body');
-  if ((!chip && event.target.closest('button')) || videoToolbar || (isEditable(event.target) && !text)) return;
+  if (!(itemSurface && copyGroup) && ((!chip && event.target.closest('button')) || videoToolbar || (isEditable(event.target) && !text))) return;
   const textHit = text && !event.altKey ? textareaPointerHit(text, event, project().view.zoom) : null;
   if (textHit === 'text' || textHit === 'scrollbar') {
     // Start a fresh native selection when dragging from an already selected word.
@@ -3835,12 +4836,24 @@ function onStagePointerDown(event) {
   const node = project().nodes.find(item => item.id === article?.dataset.node);
   if (node && (text || event.target.closest('[data-drag-node]'))) {
     const graph = project();
-    const members = graph.nodes.filter(item => item !== node && selectedNodes.has(item.id));
+    if (event.altKey && ['input','output'].includes(node.type)) return;
+    const moving = groupSelection(graph, selectedNodes);
+    const descendants = groupSelection(graph, [node.id]);
+    const members = graph.nodes.filter(item => item !== node && moving.has(item.id)
+      && (!event.altKey || !['input','output'].includes(item.type)));
+    const canReparent = !event.altKey && !['input','output'].includes(node.type) && members.every(item => descendants.has(item.id));
+    const frozenGroupFrames = new Map();
+    if (canReparent) {
+      let owner = node.groupId;
+      while (owner && !frozenGroupFrames.has(owner) && groupFrames.has(owner)) {
+        frozenGroupFrames.set(owner, groupFrames.get(owner));
+        owner = graph.nodes.find(item => item.id === owner)?.groupId;
+      }
+    }
     pointerMode = {
       type: 'node', pointerId: event.pointerId, id: node.id, graph, before: captureGeometry([node, ...members]),
       startX: event.clientX, startY: event.clientY, x: node.x, y: node.y, moved:false, duplicate:event.altKey,
-      renameTitle: title && !event.altKey && !event.ctrlKey && !event.metaKey ? title : null,
-      commentLabel: !event.altKey && !event.ctrlKey && !event.metaKey ? event.target.closest('.comment-text[readonly]') : null,
+      canReparent, frozenGroupFrames,
       noteHint,
       listItem: !event.altKey && members.length === 0 ? standaloneListItem(node, inputArtifact) : null,
       pointerSample: { x:event.clientX, y:event.clientY, time:event.timeStamp },
@@ -3880,8 +4893,9 @@ function resizeNode(node, article, frame, dx, dy) {
     node.width = Math.round(size * ratio + borderX);
     node.height = Math.round(size + borderY);
   } else {
-    node.width = Math.round(Math.min(2000, Math.max(minimum.width, width)));
-    node.height = Math.round(Math.min(1600, Math.max(minimum.height, height)));
+    const text = article.querySelector('.prompt-text, .text-result, .feed-text');
+    node.width = Math.round(Math.max(minimum.width, text ? width : Math.min(2000, width)));
+    node.height = Math.round(Math.max(minimum.height, text ? height : Math.min(1600, height)));
   }
   const anchor = side => (1 - side) / 2;
   node.x = frame.x + (frame.width - node.width) * anchor(xSide);
@@ -3912,7 +4926,8 @@ function linkedPortRails(id) {
   for (const edge of edges) {
     const movingSource = edge.from === id;
     const targetId = movingSource ? edge.to : edge.from;
-    const anchor = edge.fromItem == null ? null : portWorld(edge.from, null, edge.fromItem);
+    const selection = edgeOutputSelection(edge);
+    const anchor = selection === null ? null : portWorld(edge.from, null, selection);
     const sourceNode = anchor && graph.nodes.find(node => node.id === edge.from);
     const sourceOffset = sourceNode ? anchor.y - sourceNode.y : NODE_CHIP_CENTER;
     const matches = rails.get(targetId) || [];
@@ -3929,6 +4944,7 @@ function linkedPortRails(id) {
 function onPointerMove(event) {
   if (!pointerMode && dom.stage.contains(event.target)) {
     lastCanvasPoint = { x:event.clientX, y:event.clientY };
+    updateFeedConnectorHover(event);
     const note = event.target.closest('.note-body');
     if (note) note.classList.toggle('over-note-text', textareaPointerHit(note, event, project().view.zoom) === 'text');
   }
@@ -3994,14 +5010,17 @@ function onPointerMove(event) {
       }
       if (!selectedNodes.has(node.id)) selectNode(node.id);
       if (mode.duplicate) {
-        node = duplicateNode(node, node);
-        p.nodes.push(node);
-        mode.created = node;
+        const { nodes, edges } = duplicateNodeGroup([node, ...mode.members.map(member => member.node)], p.edges);
+        [node] = nodes;
+        p.nodes.push(...nodes);
+        p.edges.push(...edges);
+        mode.created = nodes;
         mode.id = node.id;
-        setSelected([node.id]);
+        mode.members = nodes.slice(1).map(node => ({ node, x:node.x, y:node.y }));
+        setSelected(nodes.map(node => node.id));
         dom.stage.querySelector('.inspector-mini')?.remove();
         renderCanvas();
-        if (node.type === 'subspace') renderProjectList();
+        if (nodes.some(node => node.type === 'subspace')) renderProjectList();
         el = dom.nodes.querySelector(`[data-node="${CSS.escape(node.id)}"]`);
       }
       dom.stage.focus({ preventScroll: true });
@@ -4016,7 +5035,8 @@ function onPointerMove(event) {
     mode.pointerSample = { x:event.clientX, y:event.clientY, time:event.timeStamp };
     const proposed = { ...nodeBounds(el), x: mode.x + dx / view.zoom, y: mode.y + dy / view.zoom };
     const targets = event.altKey ? []
-      : [...dom.nodes.children].filter(item => !selectedNodes.has(item.dataset.node)).map(nodeBounds);
+      : [...dom.nodes.children].filter(item => !selectedNodes.has(item.dataset.node)
+        && !mode.members.some(member => member.node.id === item.dataset.node)).map(nodeBounds);
     mode.alignment = event.altKey ? null : alignNode(proposed, targets, mode.alignment, view, {
       width: dom.stage.clientWidth, height: dom.stage.clientHeight
     }, linkedPortRails(node.id), mode.pointerSpeed);
@@ -4037,6 +5057,14 @@ function onPointerMove(event) {
       article.style.top = `${member.node.y}px`;
     }
     if (mode.listItem) updateListDrop(mode, el, event);
+    if (mode.canReparent) {
+      const point = worldPoint(event.clientX, event.clientY);
+      const moving = new Set([node.id, ...mode.members.map(member => member.node.id)]);
+      mode.groupTarget = [...groupFrames].filter(([id, frame]) => !moving.has(id)
+        && point.x >= frame.x && point.x <= frame.x + frame.width
+        && point.y >= frame.y && point.y <= frame.y + frame.height)
+        .sort((a, b) => a[1].width * a[1].height - b[1].width * b[1].height)[0]?.[0];
+    }
     renderEdges();
   }
   if (mode.type === 'connect') {
@@ -4083,8 +5111,8 @@ function completeConnection(event, mode) {
     return;
   }
   const edge = { id:uid('edge'), from:mode.from, to:target.dataset.chipNode, toPort:target.dataset.inputPort,
-    ...(mode.item === null ? {} : { fromItem:mode.item }) };
-  if (p.edges.some(e => e.from === edge.from && e.to === edge.to && e.toPort === edge.toPort && e.fromItem === edge.fromItem)) return;
+    ...outputSelectionFields(mode.item) };
+  if (p.edges.some(e => e.from === edge.from && e.to === edge.to && e.toPort === edge.toPort && edgeOutputSelection(e) === mode.item)) return;
   const replaced = prior => edge.toPort !== 'data' && prior.to === edge.to && prior.toPort === edge.toPort;
   const removed = indexedItems(p.edges, replaced);
   if (removed.length) p.edges = p.edges.filter(prior => !replaced(prior));
@@ -4098,14 +5126,14 @@ function completeConnection(event, mode) {
   persist();
 }
 
-function inputConnectionProblem(source, port, target, graph, item) {
+function inputConnectionProblem(source, port, target, graph, item, fresh) {
   const kind = outputKind(source);
   const incompatible = 'These ports are incompatible.';
   if (port === 'input') return ['agent','subspace'].includes(source?.type) ? '' : incompatible;
   if (!kind || !['data','output'].includes(port)) return incompatible;
   if (target?.type !== 'agent') return '';
   const provider = state.agents.find(agent => agent.id === target.agentId)?.provider;
-  const artifact = inputArtifact(source, graph, item) || { kind };
+  const artifact = fresh || inputArtifact(source, graph, item) || { kind };
   return agentInputProblem(provider, artifact, serverEndpoints.get(provider), target.imageInputMode);
 }
 
@@ -4139,12 +5167,29 @@ function finishPointer(event) {
   }
   if (!listEdited) {
     const moved = mode.type === 'resize' || (mode.type === 'node' && mode.moved);
-    const group = mode.type === 'node' && !mode.created && mode.moved ? [mode.id, ...mode.members.map(member => member.node.id)] : [];
-    const displaced = moved && mode.graph === project() ? resolveCanvasOverlaps([mode.id, ...group], group) : [];
-    if (mode.created) rememberInsertion(mode.graph, [mode.created], displaced.filter(snapshot => snapshot.node !== mode.created));
-    else if (mode.before) rememberGeometry(mode.graph, [...mode.before,
-      ...displaced.filter(snapshot => !mode.before.some(original => original.node === snapshot.node))]);
+    const group = mode.type === 'node' && mode.moved ? [mode.id, ...mode.members.map(member => member.node.id)] : [];
+    const movedNode = mode.canReparent && mode.moved && event?.type === 'pointerup'
+      && mode.graph === project() && mode.graph.nodes.find(node => node.id === mode.id);
+    let restoreGroup;
+    if (movedNode && movedNode.groupId !== mode.groupTarget) {
+      restoreGroup = captureFields(movedNode, ['groupId','outputMemberKind']);
+      if (mode.groupTarget) movedNode.groupId = mode.groupTarget;
+      else delete movedNode.groupId;
+      delete movedNode.outputMemberKind;
+      renderGroupFrames();
+    }
+    const displaced = moved && mode.graph === project() ? resolveCanvasOverlaps(group.length ? group : [mode.id], group) : [];
+    if (mode.created) rememberInsertion(mode.graph, mode.created, displaced.filter(snapshot => !mode.created.includes(snapshot.node)));
+    else if (mode.before) {
+      const positions = [...mode.before, ...displaced.filter(snapshot => !mode.before.some(original => original.node === snapshot.node))];
+      if (restoreGroup) rememberUndo(mode.graph, () => {
+        restoreGroup();
+        positions.forEach(snapshot => snapshot.restore());
+      });
+      else rememberGeometry(mode.graph, positions);
+    }
     if (moved || (mode.type === 'pan' && mode.moved)) persist();
+    if (moved) renderEdges();
   }
   if (mode.type === 'comment-pointer') {
     if (mode.moved && event?.type === 'pointerup') aimCommentPointer(event, mode, 0);
@@ -4160,13 +5205,6 @@ function finishPointer(event) {
   dom.stage.classList.remove('panning', 'moving-node', 'resizing', 'dragging-result', 'selecting-note-text');
   scheduleCollisionCheck();
   dom.draft.innerHTML = '';
-  const editableLabel = mode.renameTitle || mode.commentLabel;
-  if (mode.type === 'node' && !mode.moved && event?.type === 'pointerup' && editableLabel?.isConnected
-    && Math.hypot(event.clientX - mode.startX, event.clientY - mode.startY) < 4
-    && editableLabel.contains(document.elementFromPoint(event.clientX, event.clientY))) {
-    if (mode.commentLabel) focusComment(mode.id);
-    else beginNodeRename(mode.renameTitle.closest('[data-chip-node]'), event);
-  }
 }
 
 function bindProjectList() {
@@ -4332,7 +5370,13 @@ function bindEvents() {
   bindPanelSizes($('.app-shell'), state, persist);
   bindDotSettings();
   $('#openCanvasFolderButton').addEventListener('click', () => openCanvasFolder(project().id));
-  $('#newProjectButton').addEventListener('click', openNewProject);
+  $('#newProjectButton').addEventListener('click', event => openProjectActions(event.currentTarget));
+  $('#newProjectButton').addEventListener('keydown', event => {
+    if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    openProjectActions(event.currentTarget);
+  });
+  $('#shareProjectButton').addEventListener('click', openShareProject);
   $('#newProjectFolderButton').addEventListener('click', openNewProjectFolder);
   $('#addAgentButton').addEventListener('click', openAddAgent);
   $('#agentList').addEventListener('click', event => {
@@ -4347,7 +5391,13 @@ function bindEvents() {
   $('#fitViewButton').addEventListener('click', fitView);
   $('#zoomInButton').addEventListener('click', () => setZoom(project().view.zoom * 1.15));
   $('#zoomOutButton').addEventListener('click', () => setZoom(project().view.zoom / 1.15));
-  $('#settingsButton').addEventListener('click', () => toast('General settings are not available yet.'));
+  $('#settingsButton').addEventListener('click', () => {
+    if (desktopUpdate?.enabled) openUpdateDialog();
+    else toast('General settings are not available yet.');
+  });
+  $('#appUpdateButton').addEventListener('click', openUpdateDialog);
+  window.desktop?.onUpdateStatus?.(renderUpdateStatus);
+  window.desktop?.updateStatus?.().then(renderUpdateStatus).catch(() => {});
   $('#addMachineButton').addEventListener('click', () => toast('Machine connections require a server connection.'));
   $('#toggleChatButton').addEventListener('click', () => $('#chatPanel').classList.toggle('open'));
   $('#collapseChat').addEventListener('click', event => {
@@ -4358,7 +5408,7 @@ function bindEvents() {
       return;
     }
     const collapsed = $('.app-shell').classList.toggle('chat-compact');
-    const label = collapsed ? 'Expand chat' : 'Collapse chat';
+    const label = collapsed ? 'Expand log' : 'Collapse log';
     event.currentTarget.setAttribute('aria-expanded', String(!collapsed));
     event.currentTarget.setAttribute('aria-label', label);
     event.currentTarget.title = label;
@@ -4375,43 +5425,44 @@ function bindEvents() {
     event.preventDefault();
     showChatAgentPicker(event.currentTarget);
   });
-  $('#sendButton').addEventListener('click', sendMessage);
-  $('#chatInput').addEventListener('keydown', event => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      sendMessage();
-    }
-  });
-  $('#attachButton').addEventListener('click', () => $('#attachmentInput').click());
-  $('#attachmentInput').addEventListener('change', event => {
-    pendingFiles = [...event.target.files];
-    $('#pendingAttachments').textContent = pendingFiles.map(file => file.name).join(', ');
-    $('#pendingAttachments').classList.toggle('hidden', !pendingFiles.length);
-  });
-  $('#dictationButton').addEventListener('click', toggleChatDictation);
-  $('#stopDictationButton').addEventListener('click', stopDictation);
-  $('#voiceModeButton').addEventListener('click', openVoiceMode);
   document.addEventListener('copy', onCopy);
   document.addEventListener('paste', onPaste);
+  const projectsSection = $('.projects-section');
   window.addEventListener('dragover', event => {
     if (!hasDroppedFiles(event)) return;
     event.preventDefault();
     const onCanvas = dom.stage.contains(event.target);
-    event.dataTransfer.dropEffect = onCanvas ? 'copy' : 'none';
+    const onProjects = projectsSection.contains(event.target);
+    event.dataTransfer.dropEffect = onCanvas || onProjects ? 'copy' : 'none';
     dom.stage.classList.toggle('file-drop-active', onCanvas);
+    projectsSection.classList.toggle('project-config-drop', onProjects);
   });
   window.addEventListener('dragleave', event => {
     if (!dom.stage.contains(event.relatedTarget)) dom.stage.classList.remove('file-drop-active');
+    if (!projectsSection.contains(event.relatedTarget)) projectsSection.classList.remove('project-config-drop');
   });
   window.addEventListener('drop', event => {
     if (!hasDroppedFiles(event)) return;
     event.preventDefault();
     dom.stage.classList.remove('file-drop-active');
+    projectsSection.classList.remove('project-config-drop');
+    if (projectsSection.contains(event.target) && dom.modal.classList.contains('hidden')) {
+      const config = [...event.dataTransfer.files].find(file => /\.appsis$/i.test(file.name));
+      const path = config && window.desktop?.pathForFile(config);
+      if (path) void importSharedProject(path, event.target.closest('[data-folder-drop]')?.dataset.folderDrop || null);
+      else toast('Drop an .appsis config. Extract a project ZIP first.');
+      return;
+    }
     if (!dom.stage.contains(event.target) || !dom.modal.classList.contains('hidden')) return;
-    importFiles([...event.dataTransfer.files], worldPoint(event.clientX, event.clientY), project());
+    const graph = project();
+    const destination = listDropTarget(graph, event.target);
+    importFiles([...event.dataTransfer.files], worldPoint(event.clientX, event.clientY), graph, destination?.node, destination?.groupKind);
   });
   dom.stage.addEventListener('pointerdown', onStagePointerDown);
-  dom.stage.addEventListener('pointerleave', () => { lastCanvasPoint = null; });
+  dom.stage.addEventListener('pointerleave', () => {
+    lastCanvasPoint = null;
+    setFeedEntryUnderResizeHandle(null);
+  });
   dom.stage.addEventListener('contextmenu', event => event.preventDefault());
   dom.stage.addEventListener('dragstart', event => {
     if (event.target.closest('.node')) event.preventDefault();
@@ -4424,15 +5475,30 @@ function bindEvents() {
   });
   dom.stage.addEventListener('focusout', event => {
     if (event.target.matches('.comment-text')) event.target.readOnly = true;
+    const editor = event.target.closest('.feed-text-content textarea');
+    const card = editor?.closest('.feed-text');
+    if (!card?.isConnected || card.contains(event.relatedTarget)) return;
+    const toggle = card.querySelector('[data-feed-toggle][aria-expanded="true"]');
+    if (!toggle || card.querySelector('[data-feed-content]').hidden) return;
+    const node = project().nodes.find(node => node.id === card.closest('.node').dataset.node);
+    if (node) toggleFeedText(toggle, resultItems(node)[Number(editor.dataset.resultText)]);
   });
   dom.stage.addEventListener('keydown', event => {
     if (!event.isComposing && event.target.matches('[data-note-hint]') && ['Backspace','Delete'].includes(event.key)) event.target.select();
     const closeCommentEditor = event.target.matches('.comment-text') && ['Enter','Escape'].includes(event.key);
     const closeNoteEditor = event.target.matches('.note-body') && event.key === 'Escape';
-    if (!event.isComposing && (closeCommentEditor || closeNoteEditor)) {
+    const closeListEditor = event.target.matches('.feed-text-content textarea')
+      && (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey)));
+    if (!event.isComposing && (closeCommentEditor || closeNoteEditor || closeListEditor)) {
       event.preventDefault();
       event.stopPropagation();
       dom.stage.focus({ preventScroll:true });
+      return;
+    }
+    const runOptions = event.target.closest('[data-run-options]');
+    if (runOptions && event.key === 'ArrowDown') {
+      event.preventDefault();
+      openRunOptions(runOptions);
       return;
     }
     const picker = event.target.closest(agentPickerSelectors);
@@ -4476,7 +5542,11 @@ function bindEvents() {
   window.addEventListener('resize', () => { if (contextMenuAnchor) closeMenu(); });
   dom.stage.addEventListener('wheel', onCanvasWheel, { passive: false });
   dom.stage.addEventListener('dblclick', event => {
-    if (isBlankCanvas(event.target)) showCanvasAddMenu(event.clientX, event.clientY);
+    const heading = event.target.closest('.node-chip, .comment-text[readonly]');
+    if (heading) {
+      event.preventDefault();
+      beginNodeRename(heading.closest('[data-chip-node]') || nodeChip(heading.dataset.nodeBody), event);
+    } else if (isBlankCanvas(event.target)) showCanvasAddMenu(event.clientX, event.clientY);
   });
   dom.stage.addEventListener('click', event => {
     if (event.target.closest('.zoom-controls') || (event.shiftKey && event.target.closest('.node'))) return;
@@ -4493,6 +5563,7 @@ function bindEvents() {
       return;
     }
     const run = event.target.closest('[data-run-node]');
+    const runOptions = event.target.closest('[data-run-options]');
     const stop = event.target.closest('[data-stop-result]');
     const upload = event.target.closest('[data-upload-image]');
     const del = event.target.closest('[data-delete-node]');
@@ -4504,15 +5575,18 @@ function bindEvents() {
     const openSpace = event.target.closest('[data-open-subspace]');
     const listAdd = event.target.closest('[data-list-add]');
     const listRemove = event.target.closest('[data-list-remove]');
+    const textDocument = event.target.closest('[data-open-text]');
     const tile = event.target.closest('[data-result-choice]');
     if (chip && event.detail === 0) selectNode(chip.dataset.chipNode);
-    else if (run) runNode(run.dataset.runNode, run);
+    else if (run && !run.disabled) runFrom(run.dataset.runNode);
+    else if (runOptions) openRunOptions(runOptions);
     else if (stop) stopResult(stop.dataset.stopResult);
     else if (upload) handleReferenceUpload(upload.dataset.uploadImage);
     else if (revealFile) revealNodeFile(revealFile);
     else if (subspaceFolder) openCanvasFolder(subspaceFolder.dataset.openSubspaceFolder);
     else if (artifactAction) performArtifactAction(artifactAction);
     else if (openSpace) selectSubspace(openSpace.dataset.openSubspace);
+    else if (textDocument) openTextDocument(textDocument);
     else if (listAdd) editList(listAdd);
     else if (listRemove) editList(listRemove, Number(listRemove.dataset.listRemove));
     else if (tile) {
@@ -4605,6 +5679,12 @@ function bindEvents() {
   });
   window.addEventListener('keydown', event => {
     scheduleWindowsPaste(event);
+    if ((event.ctrlKey || event.metaKey) && event.code === 'KeyG' && !event.altKey && !event.shiftKey
+      && selectedNodes.size > 1 && !isEditable(event.target) && dom.stage.contains(document.activeElement)) {
+      event.preventDefault();
+      createCanvasGroup(project(), selectedNodes);
+      return;
+    }
     if (event.key === 'F2' && !isEditable(event.target) && dom.stage.contains(document.activeElement) && currentNode()) {
       event.preventDefault();
       beginNodeRename(nodeChip(currentNode().id));
@@ -4631,16 +5711,27 @@ function bindEvents() {
 injectIcons();
 bindEvents();
 renderAll();
+if (workspaceReadOnly) {
+  dom.windowStatus.textContent = backupWorkspace ? 'Workspace backup · read-only' : 'Workspace unavailable · read-only';
+  modal(`<div class="modal"><h2>${backupWorkspace ? 'Opened the last workspace backup' : 'Could not open the workspace'}</h2>
+    <p>Saving is disabled in this window to protect the files on disk.</p>
+    <div class="modal-actions"><button class="secondary-button" type="button" data-close-modal>Close</button></div></div>`);
+}
 document.fonts.ready.then(() => dom.nodes.querySelectorAll('[data-feed-toggle]').forEach(syncFeedToggle));
 setInterval(() => {
   for (const timer of dom.nodes.querySelectorAll('[data-elapsed-since]')) timer.textContent = elapsedTime(Number(timer.dataset.elapsedSince));
+  const notices = dom.nodes.querySelectorAll('[data-run-idle]');
+  if (!notices.length) return;
+  const outputs = new Map(project().nodes.map(node => [node.id, node]));
+  const now = performance.now();
+  for (const notice of notices) notice.hidden = !runIsQuiet(resultRequests.get(outputs.get(notice.dataset.runIdle)), now);
 }, 1000);
 const cliDiscovery = [...cliSetups].map(async ([provider, cli]) => {
   const status = await window.desktop?.[cli.check]?.().catch(() => 'unavailable');
   if (status) updateCliAvailability(provider, status);
   return {provider, status};
 });
-if (state.codexSetup === 'pending' && window.desktop?.codexConnectionStatus) {
+if (!workspaceReadOnly && state.codexSetup === 'pending' && window.desktop?.codexConnectionStatus) {
   const codexDiscovery = window.desktop.codexConnectionStatus().catch(() => 'unavailable').then(status => ({provider:'Codex', status}));
   openAgentWelcome(Promise.all([codexDiscovery, ...cliDiscovery]));
 } else window.desktop?.codexAvailable?.().then(available => {
@@ -4656,4 +5747,18 @@ for (const provider of serverSetups.keys()) {
 if (firstRun && project().nodes.length) requestAnimationFrame(fitView);
 if (firstRun) persist(true);
 
-window.WorkflowApp = Object.freeze({ setBackendAdapter, getState: () => structuredClone(state) });
+window.WorkflowApp = Object.freeze({
+  setBackendAdapter,
+  getState: () => structuredClone(state),
+  async prepareForUpdate() {
+    if (workflowVisuals.size) return 'busy';
+    const saved = await this.flushState();
+    return workflowVisuals.size ? 'busy' : saved ? 'ready' : 'unsaved';
+  },
+  async flushState() {
+    if (workspaceReadOnly || !window.desktop?.saveState) return true;
+    if (saveTimer) return saveDesktop();
+    if (saveInProgress) await saveInProgress;
+    return savedRevision >= editRevision || saveDesktop();
+  }
+});

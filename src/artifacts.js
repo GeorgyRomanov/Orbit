@@ -6,6 +6,7 @@ export const nodeLabels = {
   reference: 'Image',
   image: 'Image',
   list: 'List',
+  group: 'Group',
   audio: 'Audio',
   video: 'Video',
   subspace: 'Subspace',
@@ -60,9 +61,26 @@ export function resultArtifact(node, item = null) {
     || (node.content != null && (node.content !== '' || node.status === 'complete') ? { kind: 'text', text: String(node.content) } : null);
 }
 
+export function splitResult(artifact) {
+  return artifact.kind === 'list'
+    ? artifact.items.map(item => typeof item === 'string' ? { kind:'text', text:item } : item)
+    : [artifact];
+}
+
+export function edgeOutputSelection(edge) {
+  return edge.fromGroup ?? edge.fromItem ?? null;
+}
+
+export function outputGroupArtifact(artifact, kind) {
+  const items = artifact?.kind === 'list' ? artifact.items : artifact ? [artifact] : [];
+  const matching = items.map(item => typeof item === 'string' ? { kind:'text', text:item } : item)
+    .filter(item => item.kind === kind);
+  return matching.length > 1 ? { kind:'list', items:matching } : matching[0] || null;
+}
+
 export function outputKind(node) {
   if (node?.type === 'result') return resultArtifact(node)?.kind || 'result';
   if (node?.type === 'subspace') return 'result';
   return { prompt: 'text', reference: 'image', agent: 'result', file: 'file', project: 'project',
-    list: 'list', audio: 'audio', video: 'video', input: 'result' }[node?.type];
+    list: 'list', group: 'list', audio: 'audio', video: 'video', input: 'result' }[node?.type];
 }

@@ -1,10 +1,12 @@
-# Apsis v1.5.5
+# appsis
 
 Apsis is a Windows desktop app for node-based projects, local agents, and project chat.
 
 ## Launch
 
-[Download Apsis 1.5.5 for Windows x64](https://github.com/GeorgyRomanov/Orbit/releases/download/v1.5.5/Apsis-Windows-x64.zip). Extract the ZIP in full and launch `Apsis.exe` from the `Apsis-win32-x64` folder. The Apsis icon in the Windows notification area opens or restores the window. The executable is unsigned, so Windows may show a SmartScreen warning.
+[Download the Windows x64 installer](https://github.com/GeorgyRomanov/Orbit/releases/download/v1.5.28/appsis-Setup-1.5.28-Windows-x64.exe). The same [GitHub release](https://github.com/GeorgyRomanov/Orbit/releases/tag/v1.5.28) offers a portable ZIP. Extract that ZIP in full and launch `appsis.exe` from `appsis-win32-x64`. The tray icon opens or restores the window. Windows may show a SmartScreen warning for the unsigned installer.
+
+The installed app checks GitHub Releases and downloads new stable installers in the background. Open **Update ready** for **Restart and update** or **On next launch**. The update waits for the workspace to save and for active runs to finish before restarting. **Settings** opens the update panel. Upgrade earlier and portable builds with the installer to enable automatic updates.
 
 On first launch, **Set up agents** lists the local agent tools Apsis detects. Choose **Connect** to use an existing Codex sign-in, or **Sign in** to authenticate in your browser. Select **Set up** for another detected agent or **Continue to canvas** to finish setup later from **Agents**. Choose **Locate Codex…** for a custom installation of the [native Windows Codex CLI](https://developers.openai.com/codex/cli).
 
@@ -16,7 +18,7 @@ Add **Hermes Agent** or **OpenClaw** in **Agents**, then connect to the running 
 
 Add **Antigravity** or **Cursor** to use their Windows CLIs. Sign in to each CLI separately. Antigravity exposes **Model**, **Mode**, **Reasoning**, **Agent profile**, and **Sandbox**. Cursor exposes **Model** and **Mode**. Use **Locate CLI…** for binaries outside the standard folders. Their CLIs receive text prompts and file references through their own tools.
 
-To launch from source, run `npm install` and then `npm start`. To package the Windows build, run `npm run pack:win`.
+To launch from source, run `npm ci` and then `npm start`. To package the Windows build, run `npm run pack:win` and follow the [installer build instructions](installer/README.md).
 
 Apsis saves projects, nodes, links, messages, and folder paths in `workspace.json` in the local Electron app data directory. When updating from Orbit, Apsis uses the existing profile and project folders. A new profile starts with an empty canvas.
 
@@ -26,12 +28,12 @@ Use **New project** to choose a location and create a named project folder there
 
 - Click a project folder to reveal its main canvas and Subspaces. **New folder** lets you choose the project folder, a nested folder, or a group in the Projects sidebar.
 - Drag the inner edge of Projects or Chat to resize the panel. Apsis remembers both widths.
-- Right-click an empty part of the canvas to create a node. Ctrl+V accepts text, images, and files from the clipboard, including multiple files copied in File Explorer. Paste with a List selected to insert the whole batch into that List.
+- Right-click an empty part of the canvas to create a node. Ctrl+V accepts text, images, and files from the clipboard, including multiple files copied in File Explorer. Paste with a List selected or drop files on its card. The first item sets the allowed type for the rest of the List.
 - Choose **Comment** to leave a short label at a point on the canvas. Click the green label to edit it or drag it to move the comment. Drag the pointer to snap it to one of eight outward-facing positions around the label. Choose **Note** for a blue paper-style card with editable multiline text. Start typing to replace the sample text, or drag left near it to select and delete it first. Drag empty space to move the note, or use **Delete note** from its context menu.
 - Click a node's title or press **F2** to rename it. Drag from the title to move the node. A connected node's name accompanies its data when passed to Codex.
 - Right-click a folder, Space, or Subspace and choose **Remove**. The dialog lets you keep local files or move the Apsis-created folders to the Windows Recycle Bin.
 - Move the canvas with the right mouse button or scroll wheels. Ctrl+wheel zooms around the pointer. **Canvas dots** adjusts size, density, color, and brightness, with separate size, color, and brightness for dots near the cursor. Apsis saves these settings across restarts.
-- Drag a node by its heading or card. Drag across text to select it. Hover an edge or corner of a card to reveal its resize handle. Image nodes keep their original proportions.
+- Drag a node by its heading or card. Shift-click to select several nodes, then Alt-drag to duplicate them with their internal connections. Drag across text to select it. Hover an edge or corner of a card to reveal its resize handle. Image nodes keep their original proportions.
 - Overlapping nodes ease apart when you finish moving or resizing them, or when a node's content expands. Comment and Note can sit above other nodes without moving them. Ctrl+Z restores the positions from before a drag or resize.
 - Copy a selected node with Ctrl+C and paste it at the pointer with Ctrl+V. Alt+drag duplicates a node. Pressing Alt after a drag starts temporarily disables snapping.
 - Drag across empty canvas with the left button or Shift-click cards to select a group. You can move or delete the selection, or copy it with the links between selected nodes.
@@ -40,12 +42,14 @@ Use **New project** to choose a location and create a named project folder there
 - Visible node edges and connection anchors snap into alignment. A faint guide spans the visible canvas while an alignment is active. Select a node to highlight its connections. Hover a node to reveal its output arrow, then drag from the arrow to an agent or Subspace heading. Drop a connection on empty canvas to add and connect a compatible agent. Right-click a node for its settings.
 - File nodes can save a copy. Project nodes open the local folder. Hover a standalone Text, Image, Video, Audio, File, or project artifact node to find **Show in folder** to the left of its title. It selects the saved file or folder in File Explorer.
 - Image and Video nodes show the original media dimensions at the right edge of the header, above the preview.
-- Select a List and paste text to add a card at the top. Text previews show up to two lines and reveal the full text on click. Text and audio lists stack vertically, with the newest additions first. Audio has a seekable waveform for supported files up to 32 MB. Video controls sit below the preview. Hover or focus the speaker to adjust volume. Click it to mute or unmute.
-- Open a Subspace from its card or from the project tree. Its heading also has a folder button that opens the Subspace directory in File Explorer. Connect the nested workflow through **Input** and **Output**, then press **Run** on the parent Subspace node. Steps feeding Output run in order, and Output returns one artifact to the parent canvas.
+- Choose **Add text** on an empty or text List to write a card directly. The editor grows with your text and collapses when you leave it. Text previews show up to two lines. Text and audio lists stack vertically, with pasted items added at the top. Select an individual card and press Ctrl+C to copy it, or Alt-drag it onto a compatible List or onto the canvas. Audio has a seekable waveform for supported files up to 32 MB. Video controls sit below the preview. Hover or focus the speaker to adjust volume. Click it to mute or unmute.
+- Open a Subspace from its card or from the project tree. Its heading also has a folder button that opens the Subspace directory in File Explorer. Connect the nested workflow through **Input** and **Output**, then press **Run** on the parent Subspace node. Steps feeding Output run in order.
 
 ## Codex and chat
 
-Apsis uses the installed Codex CLI and its existing sign-in. Connect text, images, or files to the agent's shared input and press **Run**. The result node appears immediately with elapsed time, a status, and a **Stop** button. On repeat runs, progress appears directly beneath the result heading, above existing cards. The running agent has an animated outline, and a pulse travels along its connections. Chat shows progress and agent messages as they arrive. Connect an agent's output directly to another agent or Subspace, then run the receiving node after the source produces a result. For a local agent with an appropriate tool, choose **Node settings → Images → Provide as files** to pass image paths to the tool.
+Apsis uses the installed Codex CLI and its existing sign-in. Connect data to an agent or Subspace and press **Run** to execute its upstream workflow through the selected node. For each step, Apsis passes the results from that run to its dependents. A connection from an individual result card uses that card as a fixed input. The menu beside **Run** switches between **Run workflow** and **Run this node**. The button shows the selected mode's icon. **Run this node** uses inputs that already exist. For a local agent with an appropriate tool, choose **Node settings → Images → Provide as files** to pass image paths to the tool.
+
+Agents and Subspaces send separate Lists and single items by type to downstream nodes. Lists from the same output connection travel together. Multiple independent list connections still run all combinations. A node with no downstream connection displays one result node per output type. To view the results of a connected node, drag its output connection into empty canvas and choose **Output**.
 
 Use the **Agent** menu on a node to switch agents. Each Codex node has its own **Model**, **Reasoning**, and **Permissions**. The model menu shows options from the local Codex catalog. **Approve for me** uses Codex automatic review and is on by default. **Ask for permission** opens approval requests in Apsis. Choose **Custom** and **Edit permissions** to set the sandbox, when to ask, and who reviews requests.
 
